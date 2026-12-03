@@ -1523,18 +1523,43 @@ class DecomposeCollectionOperator(bpy.types.Operator):
     )
     bl_options = {"REGISTER", "UNDO"}
 
-    recursive: BoolProperty(
-        name="Nested Instances",
-        description="Also decompose collection instances nested inside the collection",
-        default=True,
+    depth: EnumProperty(
+        name="Depth",
+        description="How far to go into collection instances nested inside the collection",
+        items=prefs_mod.DECOMPOSE_DEPTH_ITEMS,
+        default='ALL',
+        options={'SKIP_SAVE'},
+    )
+    levels: IntProperty(
+        name="Levels",
+        description="Levels of collection instances to expand (1 = only the selected instances)",
+        default=2,
+        min=1,
+        max=fn.DECOMPOSE_MAX_LEVELS,
         options={'SKIP_SAVE'},
     )
 
-    _PREF_DEFAULTS = {"recursive": "decompose_nested"}
+    _PREF_DEFAULTS = {"depth": "decompose_depth", "levels": "decompose_levels"}
 
     @classmethod
     def poll(cls, context):
         return _collection_instance_poll(context)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.prop(self, "depth")
+        row = layout.row()
+        row.active = self.depth == 'LEVELS'
+        row.prop(self, "levels")
+
+    def _levels(self):
+        if self.depth == 'TOP':
+            return 1
+        if self.depth == 'LEVELS':
+            return self.levels
+        return None
 
     def execute(self, context):
         prefs_mod.apply_operator_defaults(self, context, self._PREF_DEFAULTS)
@@ -1548,8 +1573,9 @@ class DecomposeCollectionOperator(bpy.types.Operator):
 
         created = []
         approximate = 0
+        levels = self._levels()
         for instancer in instancers:
-            objs, approx = fn.decompose_collection_instance(instancer, recursive=self.recursive)
+            objs, approx = fn.decompose_collection_instance(instancer, levels=levels)
             created.extend(objs)
             approximate += approx
 
@@ -1999,6 +2025,16 @@ class UpdateCollectionStageOperator(bpy.types.Operator):
         items=prefs_mod.STAGE_SORT_ITEMS,
         default='NAME',
     )
+    group: EnumProperty(
+        name="Group By",
+        items=prefs_mod.STAGE_GROUP_ITEMS,
+        default='NONE',
+    )
+    packing: EnumProperty(
+        name="Packing",
+        items=prefs_mod.STAGE_PACKING_ITEMS,
+        default='ROWS',
+    )
     labels: BoolProperty(name="Labels", description="Name label in front of each collection", default=True)
     label_size: bpy.props.FloatProperty(
         name="Label Size", default=0.5, min=0.01, subtype='DISTANCE', unit='LENGTH',
@@ -2008,7 +2044,7 @@ class UpdateCollectionStageOperator(bpy.types.Operator):
         options={'SKIP_SAVE'},
     )
 
-    _SETTING_NAMES = ("spacing", "snap", "row_width", "sort", "labels", "label_size")
+    _SETTING_NAMES = ("spacing", "snap", "row_width", "sort", "group", "packing", "labels", "label_size")
     _PREF_DEFAULTS = {
         "instance_direct_uses": "stage_instance_direct_uses",
         "open_stage": "stage_open_after_update",
@@ -2041,6 +2077,8 @@ class UpdateCollectionStageOperator(bpy.types.Operator):
         col.prop(self, "snap")
         col.prop(self, "row_width")
         col.prop(self, "sort")
+        col.prop(self, "group")
+        col.prop(self, "packing")
         col.prop(self, "labels")
         sub = col.column()
         sub.active = self.labels

@@ -36,6 +36,12 @@ REPLACE_PIVOT_ITEMS = [
     ('KEEP', "Instance Offset", "Keep the collection's current instance offset"),
 ]
 
+DECOMPOSE_DEPTH_ITEMS = [
+    ('TOP', "Top Level", "Only the selected instances; collection instances inside stay instances"),
+    ('LEVELS', "Levels", "Decompose a set number of levels of nested collection instances"),
+    ('ALL', "Fully Recursive", "Decompose every nested collection instance, all the way down"),
+]
+
 RESET_ANCHOR_ITEMS = [
     ('BOTTOM_CENTER', "Bottom Center", "Bottom center of the collection's bounds"),
     ('CENTER', "Bounds Center", "Center of the collection's bounds"),
@@ -52,6 +58,19 @@ STAGE_ANCHOR_ITEMS = [
 STAGE_SORT_ITEMS = [
     ('NAME', "Name", "Alphabetical"),
     ('SIZE', "Size", "Largest footprint first (tighter packing)"),
+]
+
+STAGE_GROUP_ITEMS = [
+    ('NONE', "None", "One layout for all collections"),
+    ('SCENE', "Scene", (
+        "One block per scene, side by side, for the collections only that scene uses; "
+        "collections used by several scenes go in Shared, unused ones in Unused"
+    )),
+]
+
+STAGE_PACKING_ITEMS = [
+    ('ROWS', "Rows", "Strict rows; each row is as deep as its deepest collection"),
+    ('BOUNDS', "Bounding Box", "Pack each collection's bounding box into the gaps rows would leave (tighter)"),
 ]
 
 
@@ -220,6 +239,8 @@ _STAGE_LAYOUT_PREFS = {
     "snap": "stage_snap",
     "row_width": "stage_row_width",
     "sort": "stage_sort",
+    "group": "stage_group",
+    "packing": "stage_packing",
     "labels": "stage_labels",
     "label_size": "stage_label_size",
 }
@@ -425,10 +446,18 @@ class EVToolkitPreferences(bpy.types.AddonPreferences):
     )
 
     # Collections: collection tools
-    decompose_nested: BoolProperty(
-        name="Decompose: Nested Instances",
-        description="Decompose Collection also decomposes collection instances nested inside",
-        default=True,
+    decompose_depth: EnumProperty(
+        name="Decompose: Depth",
+        description="How far Decompose Collection goes into nested collection instances",
+        items=DECOMPOSE_DEPTH_ITEMS,
+        default='ALL',
+    )
+    decompose_levels: IntProperty(
+        name="Decompose: Levels",
+        description="Levels Decompose Collection expands when Depth is Levels (1 = top level only)",
+        default=2,
+        min=1,
+        max=fn.DECOMPOSE_MAX_LEVELS,
     )
     replace_pivot: EnumProperty(
         name="Replace: Pivot",
@@ -498,6 +527,8 @@ class EVToolkitPreferences(bpy.types.AddonPreferences):
         default=0.0, min=0.0, subtype='DISTANCE', unit='LENGTH',
     )
     stage_sort: EnumProperty(name="Order", items=STAGE_SORT_ITEMS, default='NAME')
+    stage_group: EnumProperty(name="Group By", items=STAGE_GROUP_ITEMS, default='NONE')
+    stage_packing: EnumProperty(name="Packing", items=STAGE_PACKING_ITEMS, default='ROWS')
     stage_labels: BoolProperty(name="Labels", description="Name label in front of each collection", default=True)
     stage_label_size: FloatProperty(
         name="Label Size", default=0.5, min=0.01, subtype='DISTANCE', unit='LENGTH',
@@ -659,7 +690,10 @@ class EVToolkitPreferences(bpy.types.AddonPreferences):
         layout.label(text="Options each tool starts with. The redo panel still changes them for one run.", icon='INFO')
 
         col = self._section(layout, "Collection Tools", 'OUTLINER_COLLECTION')
-        col.prop(self, "decompose_nested", text="Decompose: Nested Instances")
+        col.prop(self, "decompose_depth", text="Decompose: Depth")
+        sub = col.row()
+        sub.active = self.decompose_depth == 'LEVELS'
+        sub.prop(self, "decompose_levels", text="Decompose: Levels")
         col.prop(self, "replace_pivot", text="Replace with Instance: Pivot")
         col.prop(self, "replace_top_level", text="Replace with Instance: Top-Level")
         col.prop(self, "reset_anchor", text="Reset Anchor: Anchor")
@@ -680,6 +714,8 @@ class EVToolkitPreferences(bpy.types.AddonPreferences):
         col.prop(self, "stage_snap")
         col.prop(self, "stage_row_width")
         col.prop(self, "stage_sort")
+        col.prop(self, "stage_group")
+        col.prop(self, "stage_packing")
         col.prop(self, "stage_labels")
         sub = col.column()
         sub.active = self.stage_labels

@@ -2326,23 +2326,25 @@ def _decompose_into(
     target_collections: List[bpy.types.Collection],
     new_parent: Optional[bpy.types.Object],
     new_parent_world: Optional[Matrix],
-    recursive: bool,
+    levels: int,
     depth: int,
 ) -> Tuple[List[bpy.types.Object], int]:
     """Copy `coll`'s contents into `target_collections`, placed by `transform`.
 
-    Root copies are parented to `new_parent` (whose true world matrix is
-    `new_parent_world`). Returns (every object created, nested ones included;
-    number of placements that had to be approximated).
+    `coll` sits at nesting `depth` (0 = the instance being decomposed). Nested
+    collection instances are expanded while `depth + 1 < levels`; past that they
+    are copied as plain instances. Root copies are parented to `new_parent`
+    (whose true world matrix is `new_parent_world`). Returns (every object
+    created, nested ones included; number of placements that had to be approximated).
     """
     objects = _collection_tree_objects(coll)
     visible_vp, visible_render = _collection_tree_visibility(coll)
     copied_ptrs = {obj.as_pointer() for obj in objects}
 
-    # Nested instances are expanded in place of the instancer when recursing; the
-    # instancer is only kept (as a plain empty) when other copied objects hang off it.
+    # Nested instances are expanded in place of the instancer while within `levels`;
+    # the instancer is only kept (as a plain empty) when other copied objects hang off it.
     nested: List[bpy.types.Object] = []
-    if recursive and depth < 32:
+    if depth + 1 < levels:
         nested = [obj for obj in objects if get_instanced_collection(obj) is not None]
     drop = {
         obj.as_pointer()
@@ -2360,7 +2362,7 @@ def _decompose_into(
             target.objects.link(dst)
         dst.hide_viewport = src.hide_viewport or src.as_pointer() not in visible_vp
         dst.hide_render = src.hide_render or src.as_pointer() not in visible_render
-        if recursive and src in nested:
+        if src in nested:
             dst.instance_type = 'NONE'
             dst.instance_collection = None
         created.append(dst)
@@ -2378,7 +2380,7 @@ def _decompose_into(
             target_collections,
             nested_parent,
             nested_parent_world,
-            recursive,
+            levels,
             depth + 1,
         )
         created.extend(nested_created)
@@ -2386,12 +2388,18 @@ def _decompose_into(
     return created, approximate
 
 
+DECOMPOSE_MAX_LEVELS = 32  # "fully recursive" stops here, guarding against instance cycles
+
+
 def decompose_collection_instance(
     instancer: bpy.types.Object,
-    recursive: bool = True,
+    levels: Optional[int] = None,
 ) -> Tuple[List[bpy.types.Object], int]:
     """Replace a collection instance with editable copies of its contents, in place.
 
+    `levels` is how many levels of collection instances to expand: 1 expands only
+    this instance (nested instances stay instances), 2 also expands the instances
+    inside it, and so on. None expands everything (up to DECOMPOSE_MAX_LEVELS).
     The instanced collection itself is left untouched. Copies get their own
     object data, land in the instancer's collections at exactly the same world
     transforms, and keep the instancer's parent. The instancer is removed.
@@ -2401,13 +2409,14 @@ def decompose_collection_instance(
     if coll is None:
         return [], 0
     target_collections = list(instancer.users_collection)
+    levels = DECOMPOSE_MAX_LEVELS if levels is None else max(1, min(levels, DECOMPOSE_MAX_LEVELS))
     created, approximate = _decompose_into(
         coll,
         _instance_space(instancer),
         target_collections,
         instancer.parent,
         instancer.parent.matrix_world.copy() if instancer.parent else None,
-        recursive,
+        levels,
         0,
     )
     _detach_children_keep_transform(instancer, instancer.parent)
@@ -2885,13 +2894,19 @@ STAGE_SETTINGS_KEY = "custom_utils_stage_settings"
 STAGE_RETURN_SCENE_KEY = "custom_utils_stage_return_scene"
 STAGE_LABELS_KEY = "custom_utils_stage_labels"
 STAGE_LABEL_TARGET_KEY = "custom_utils_stage_label_for"
+STAGE_GROUP_LABEL_KEY = "custom_utils_stage_group_label"
+STAGE_GROUPS_KEY = "custom_utils_stage_groups"  # JSON [[name, x, y], ...]: scene group headers
 STAGE_DEFAULT_NAME = "Collection Stage"
+STAGE_SHARED_GROUP = "Shared"
+STAGE_UNUSED_GROUP = "Unused"
 
 STAGE_DEFAULT_SETTINGS: Dict[str, Any] = {
     "spacing": 2.0,
     "snap": 1.0,
     "row_width": 0.0,
     "sort": 'NAME',
+    "group": 'NONE',
+    "packing": 'ROWS',
     "labels": True,
     "label_size": 0.5,
 }
@@ -3131,6 +3146,164 @@ def _pack_stage_items(
     return deltas
 
 
+def _skyline_add(skyline: List[Tuple[float, float, float]], x: float, width: float, top: float) -> List[Tuple[float, float, float]]:
+    """Raise the skyline [(x, width, height), ...] to `top` over [x, x + width)."""
+    end = x + width
+    result: List[Tuple[float, float, float]] = []
+    for seg_x, seg_w, seg_h in skyline:
+        seg_end = seg_x + seg_w
+        if seg_end <= x + 1e-9 or seg_x >= end - 1e-9:
+            result.append((seg_x, seg_w, seg_h))
+            continue
+        if seg_x < x:
+            result.append((seg_x, x - seg_x, seg_h))
+        if seg_end > end:
+            result.append((end, seg_end - end, seg_h))
+    result.append((x, width, top))
+    result.sort(key=lambda seg: seg[0])
+    merged: List[Tuple[float, float, float]] = []
+    for seg in result:
+        if merged and abs(merged[-1][2] - seg[2]) <= 1e-9:
+            prev = merged[-1]
+            merged[-1] = (prev[0], prev[1] + seg[1], prev[2])
+        else:
+            merged.append(seg)
+    return merged
+
+
+def _pack_stage_items_bounds(
+    items: List[Tuple[bpy.types.Collection, Vector, Vector]],
+    origin_x: float,
+    top_y: float,
+    settings: Dict[str, Any],
+    row_width: float,
+) -> Dict[int, Vector]:
+    """Pack items by their bounding boxes into the gaps rows would leave (skyline,
+    bottom-left), within `row_width` along +X and growing toward -Y, all on Z=0.
+
+    Each box is padded by the spacing plus one grid step, so snapping an item's
+    offset (X/Z away from the previous item/the ground, Y toward the front) never
+    brings it closer than the spacing to another. Returns {collection pointer: delta}.
+    """
+    spacing = settings["spacing"]
+    snap = settings["snap"]
+    pad = spacing + (snap if snap > 0 else 0.0)
+    label_space = _label_space(settings)
+    boxes = []
+    for coll, lo, hi in items:
+        width = max(hi.x - lo.x, _label_width(coll, settings)) + pad
+        depth = hi.y - lo.y + label_space + pad
+        boxes.append((coll, lo, hi, width, depth))
+    bin_width = max([row_width + pad] + [box[3] for box in boxes])
+
+    skyline = [(0.0, bin_width, 0.0)]
+    deltas: Dict[int, Vector] = {}
+    for coll, lo, hi, width, depth in boxes:
+        best: Optional[Tuple[float, float]] = None
+        for start, (seg_x, _seg_w, _seg_h) in enumerate(skyline):
+            if seg_x + width > bin_width + 1e-6:
+                break
+            floor, covered, index = 0.0, seg_x, start
+            while covered < seg_x + width - 1e-9 and index < len(skyline):
+                floor = max(floor, skyline[index][2])
+                covered = skyline[index][0] + skyline[index][1]
+                index += 1
+            if best is None or (floor, seg_x) < best:
+                best = (floor, seg_x)
+        floor, x = best
+        skyline = _skyline_add(skyline, x, width, floor + depth)
+        deltas[coll.as_pointer()] = Vector((
+            _snap_up(origin_x + x - lo.x, snap),
+            _snap_down(top_y - floor - hi.y, snap),
+            _snap_up(-lo.z, snap),
+        ))
+    return deltas
+
+
+def _pack_block(
+    items: List[Tuple[bpy.types.Collection, Vector, Vector]],
+    origin_x: float,
+    top_y: float,
+    settings: Dict[str, Any],
+    row_width: float,
+) -> Dict[int, Vector]:
+    if settings.get("packing") == 'BOUNDS':
+        return _pack_stage_items_bounds(items, origin_x, top_y, settings, row_width)
+    return _pack_stage_items(items, origin_x, top_y, settings, row_width)
+
+
+def _auto_row_width(
+    colls: List[bpy.types.Collection],
+    bounds: Dict[int, Tuple[Vector, Vector]],
+    settings: Dict[str, Any],
+) -> float:
+    """Row width giving a roughly square block for these collections."""
+    spacing = settings["spacing"]
+    area, widest = 0.0, 0.0
+    for coll in colls:
+        lo, hi = bounds[coll.as_pointer()]
+        width = max(hi.x - lo.x, _label_width(coll, settings)) + spacing
+        area += width * (hi.y - lo.y + _label_space(settings) + spacing)
+        widest = max(widest, width)
+    return max(math.sqrt(area), widest)
+
+
+def _scene_collection_uses(scene: bpy.types.Scene) -> Set[int]:
+    """Pointers of every collection a scene uses: linked in it, instanced in it, or
+    nested (as a child or an instance) inside one of those, at any depth."""
+    used: Set[int] = set()
+    stack: List[bpy.types.Collection] = list(scene.collection.children_recursive)
+    stack.extend(
+        obj.instance_collection for obj in scene.collection.all_objects
+        if get_instanced_collection(obj) is not None
+    )
+    while stack:
+        coll = stack.pop()
+        if coll.as_pointer() in used:
+            continue
+        used.add(coll.as_pointer())
+        stack.extend(coll.children)
+        stack.extend(
+            obj.instance_collection for obj in coll.all_objects
+            if get_instanced_collection(obj) is not None
+        )
+    return used
+
+
+def _group_by_scene(
+    colls: List[bpy.types.Collection], stage: bpy.types.Scene
+) -> List[Tuple[str, List[bpy.types.Collection]]]:
+    """[(group name, collections)]: one group per scene (alphabetical) for collections
+    only that scene uses, then Shared (2+ scenes), then Unused (none). Keeps the
+    order of `colls` inside each group."""
+    uses = [(scene.name, _scene_collection_uses(scene)) for scene in bpy.data.scenes if scene != stage]
+    groups: Dict[str, List[bpy.types.Collection]] = {}
+    for coll in colls:
+        scenes = [name for name, used in uses if coll.as_pointer() in used]
+        if len(scenes) == 1:
+            key = scenes[0]
+        elif scenes:
+            key = STAGE_SHARED_GROUP
+        else:
+            key = STAGE_UNUSED_GROUP
+        groups.setdefault(key, []).append(coll)
+    special = (STAGE_SHARED_GROUP, STAGE_UNUSED_GROUP)
+    order = sorted((name for name in groups if name not in special), key=str.lower)
+    order += [name for name in special if name in groups]
+    return [(name, groups[name]) for name in order]
+
+
+def _group_label_size(settings: Dict[str, Any]) -> float:
+    return settings["label_size"] * 2.0
+
+
+def _header_footprint(header: Tuple[str, float, float], settings: Dict[str, Any]) -> Tuple[float, float, float, float]:
+    """(min x, min y, max x, max y) of a scene group header (text baseline at y)."""
+    name, x, y = header
+    size = _group_label_size(settings)
+    return (x, y - size * 0.3, x + len(name) * size * _LABEL_CHAR_WIDTH, y + size)
+
+
 def _footprint(coll: bpy.types.Collection, lo: Vector, hi: Vector, settings: Dict[str, Any]) -> Tuple[float, float, float, float]:
     """(min x, min y, max x, max y) an item occupies on the stage, label included."""
     return (
@@ -3145,6 +3318,7 @@ def _rebuild_stage_labels(
     stage: bpy.types.Scene,
     placed: List[Tuple[bpy.types.Collection, Vector, Vector]],
     settings: Dict[str, Any],
+    headers: Optional[List[Tuple[str, float, float]]] = None,
 ) -> None:
     labels = _stage_labels_collection(stage, create=settings["labels"])
     if labels is not None:
@@ -3168,6 +3342,24 @@ def _rebuild_stage_labels(
         label.location = (lo.x, lo.y - size * 1.1, 0.0)
         label.hide_select = True
         labels.objects.link(label)
+    group_size = _group_label_size(settings)
+    for name, x, y in headers or ():
+        curve = bpy.data.curves.new(f"Group {name}", 'FONT')
+        curve.body = name
+        curve.size = group_size
+        curve.align_x = 'LEFT'
+        label = bpy.data.objects.new(f"Group {name}", curve)
+        label[STAGE_GROUP_LABEL_KEY] = name
+        label.location = (x, y, 0.0)
+        label.hide_select = True
+        labels.objects.link(label)
+
+
+def _stored_group_headers(stage: bpy.types.Scene) -> List[Tuple[str, float, float]]:
+    try:
+        return [(str(n), float(x), float(y)) for n, x, y in json.loads(stage.get(STAGE_GROUPS_KEY, "[]"))]
+    except (TypeError, ValueError):
+        return []
 
 
 def _bounds_or_offset(coll: bpy.types.Collection, depsgraph: bpy.types.Depsgraph) -> Tuple[Vector, Vector]:
@@ -3214,7 +3406,9 @@ def update_collection_stage(
     in another stage collection ride along with it. `anchor` ('KEEP', 'BOTTOM_CENTER',
     'CENTER') sets the instance offset of targets that nothing instances yet.
     `settings=None` uses the layout saved on the stage, or `default_settings` for a
-    new stage.
+    new stage. settings["group"] == 'SCENE' places the collections of an update
+    (targets=None) in one block per scene, side by side (see `_group_by_scene`);
+    settings["packing"] == 'BOUNDS' packs boxes into gaps instead of strict rows.
 
     Returns a report dict: stage, added, moved, instanced, skipped [(name, reason)],
     nested [(name, outer name)], absorbed, overlaps [(a, b)].
@@ -3325,27 +3519,46 @@ def update_collection_stage(
         movable.sort(key=lambda c: c.name.lower())
 
     spacing = settings["spacing"]
+    headers = [] if relayout or not fixed else _stored_group_headers(stage)
     footprints = [_footprint(c, *bounds[c.as_pointer()], settings) for c in fixed]
+    footprints += [_header_footprint(header, settings) for header in headers]
     if footprints:
         origin_x = min(fp[0] for fp in footprints)
         top_y = min(fp[1] for fp in footprints) - spacing
     else:
         origin_x, top_y = 0.0, 0.0
-    row_width = settings["row_width"]
-    if row_width <= 0.0:
-        area, widest = 0.0, 0.0
-        for coll in fixed + movable:
-            lo, hi = bounds[coll.as_pointer()]
-            width = max(hi.x - lo.x, _label_width(coll, settings)) + spacing
-            area += width * (hi.y - lo.y + _label_space(settings) + spacing)
-            widest = max(widest, width)
-        row_width = max(math.sqrt(area), widest)
-        if footprints:
-            row_width = max(row_width, max(fp[2] for fp in footprints) - origin_x)
 
-    deltas = _pack_stage_items(
-        [(c, *bounds[c.as_pointer()]) for c in movable], origin_x, top_y, settings, row_width
-    )
+    if settings.get("group") == 'SCENE' and targets is None and movable:
+        deltas: Dict[int, Vector] = {}
+        group_gap = max(spacing * 3.0, spacing + _group_label_size(settings))
+        header_size = _group_label_size(settings) if settings["labels"] else 0.0
+        block_top = top_y - header_size * 1.5
+        cursor_x = origin_x
+        for name, colls in _group_by_scene(movable, stage):
+            row_width = settings["row_width"]
+            if row_width <= 0.0:
+                row_width = _auto_row_width(colls, bounds, settings)
+            items = [(c, *bounds[c.as_pointer()]) for c in colls]
+            block = _pack_block(items, cursor_x, block_top, settings, row_width)
+            deltas.update(block)
+            right = max(
+                _footprint(c, lo + block[c.as_pointer()], hi + block[c.as_pointer()], settings)[2]
+                for c, lo, hi in items
+            )
+            if header_size:
+                header = (name, cursor_x, top_y - header_size)
+                headers.append(header)
+                right = max(right, _header_footprint(header, settings)[2])
+            cursor_x = right + group_gap
+    else:
+        row_width = settings["row_width"]
+        if row_width <= 0.0:
+            row_width = _auto_row_width(fixed + movable, bounds, settings)
+            if footprints:
+                row_width = max(row_width, max(fp[2] for fp in footprints) - origin_x)
+        deltas = _pack_block(
+            [(c, *bounds[c.as_pointer()]) for c in movable], origin_x, top_y, settings, row_width
+        )
     for coll in movable:
         delta = deltas[coll.as_pointer()]
         if delta.length > 0.0:
@@ -3364,7 +3577,10 @@ def update_collection_stage(
                 report["absorbed"].append(coll.name)
 
     placed = [(c, *bounds[c.as_pointer()]) for c in fixed + movable]
-    _rebuild_stage_labels(stage, placed, settings)
+    if not settings["labels"]:
+        headers = []
+    stage[STAGE_GROUPS_KEY] = json.dumps(headers)
+    _rebuild_stage_labels(stage, placed, settings, headers)
 
     boxes = [(c.name, _footprint(c, lo, hi, settings)) for c, lo, hi in placed]
     for i, (name_a, a) in enumerate(boxes):

@@ -96,8 +96,8 @@ Edit → Preferences → Add-ons → EV Toolkit. Four tabs:
   clipboard), Geometry Nodes (paste excludes active, import attaches to active,
   export folder), Copy Render Settings (include output), Scale Proxy (height,
   uniform scale, cameras & lights, follow viewport, keep proxy).
-- **Collections**: the options collection tools start with (Decompose nested
-  instances, Replace with Instance pivot and top-level, Reset Anchor anchor) and
+- **Collections**: the options collection tools start with (Decompose depth
+  and levels, Replace with Instance pivot and top-level, Reset Anchor anchor) and
   the Collection Stage: scene name, Update/Send options, and the layout a new
   stage starts with (each stage then keeps its own layout).
 
@@ -121,8 +121,11 @@ Source collections are never modified; copies get their own object data
 - **Decompose Collection**: replace the selected instances with editable copies
   of their contents at exactly the same world transforms (including instance
   offset, nested instances, and non-uniform instance scale). Parts land in the
-  instance's collections and keep the instance's parent. “Nested Instances”
-  (redo panel) controls whether nested collection instances are decomposed too.
+  instance's collections and keep the instance's parent. “Depth” (redo panel)
+  sets how far it goes into nested collection instances: **Top Level** expands
+  only the selected instances (instances inside stay instances), **Levels**
+  expands a set number of levels (1 = top level only, 2 = one level of nesting
+  below, ...), and **Fully Recursive** expands everything.
 - **Merge Collections**: merge the collections of 2+ selected instances into one
   new collection instanced by the active instance; the other instances are
   removed and nothing moves visually.
@@ -182,6 +185,15 @@ collection, do not move.
   - Layout: spacing, grid snap (collections only move by whole grid steps, so
     modular parts stay grid-aligned), row width, order (name or size), labels.
     These are saved with the stage and used by Send to Stage.
+  - Group By: **None**, or **Scene**: one block per scene, side by side with a
+    scene-name header (when labels are on), holding the collections only that
+    scene uses (linked, instanced, or nested inside something it uses).
+    Collections used by several scenes go in a **Shared** block, unused ones in
+    **Unused**. Grouping applies to the collections an update places, so use
+    Relayout All to regroup the whole stage; Send to Stage ignores it.
+  - Packing: **Rows** (strict rows, each as deep as its deepest collection) or
+    **Bounding Box** (each collection's bounding box is packed into the gaps rows
+    would leave, e.g. beside a long collection; Order: Size packs tightest).
 - **Send to Stage** (Collections menu and pie, Outliner collection right-click):
   puts the selection's collections (the collection of a selected instance, or
   the collection holding a selected object) in a free spot. Run it on a
