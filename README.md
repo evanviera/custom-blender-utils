@@ -85,16 +85,25 @@ writes changed image files (new or packed images are packed into the .blend),
 **Bake Selected to Texture** (EV Paint sidebar, Utilities menu) turns procedural
 materials into textures you can paint. For each selected mesh it bakes the
 material's color (Cycles' diffuse color pass, so no lighting) into one image per
-object, at 512 to 8K, and wires it in:
+object, at 512 to 8K, and wires it in. **Bake From Shader** (default) starts at the
+shader that defines the material: it looks past nodes between it and the Material
+Output that only pass a shader along, such as an atmosphere group, which aren't
+baked and stay wired in. **Bake From Material Output** bakes and replaces
+everything plugged into the output instead.
 - A shader with a color input (Principled Base Color, or Color): the image
   replaces what fed that input, on every output using it (EEVEE and Cycles
   outputs included). Metallic doesn't darken the bake.
 - A Mix Shader, node group or similar: the image goes into a new Principled BSDF
   that becomes the surface on every output.
 
-The replaced nodes stay in the material, unplugged. Images are saved to `baked_textures/` next to the .blend (or
+The replaced nodes stay in the material, unplugged, or with **Delete Old Nodes**
+are deleted (only those feeding nothing else; such objects can't be re-baked). Images are saved to `baked_textures/` next to the .blend (or
 packed if it's unsaved). Then it starts painting the active object.
-- Objects without UVs are Smart UV Projected first (an option).
+- **UVs**: by default each object gets its own **EV Bake UV** map (Smart UV
+  Project), used only by the baked image, so overlapping or tiled UVs don't
+  break the bake. Existing UV maps stay as they are and still drive everything
+  else; re-bakes reuse the bake map, and painting uses it. **Existing UVs** bakes
+  onto the active UV map instead, for objects whose UVs are already clean.
 - A material another object also uses gets copied for the baked object, so the
   other object keeps its look.
 - Already-baked objects are skipped; **Re-bake** bakes from the procedural nodes

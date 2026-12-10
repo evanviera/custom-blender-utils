@@ -135,6 +135,12 @@ class PAINT_OT_ev_paint_selected(bpy.types.Operator):
 
         obj.active_material_index = slot_index
         mat.node_tree.nodes.active = node
+        # Paint on the UV map the texture reads (say, a bake's own UVs), when a UV Map node sets it.
+        vector = node.inputs.get("Vector")
+        if vector is not None and vector.is_linked and vector.links[0].from_node.type == 'UVMAP':
+            layer = obj.data.uv_layers.get(vector.links[0].from_node.uv_map)
+            if layer is not None:
+                obj.data.uv_layers.active = layer
         images = list(mat.texture_paint_images)
         if image in images:
             mat.paint_active_slot = images.index(image)
