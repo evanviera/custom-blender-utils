@@ -27,6 +27,7 @@ from . import abr
 from . import brush_import
 from . import color_wheel
 from . import painting
+from . import bake
 
 # If any of these modules were previously imported, reload them (dependencies first)
 if "bpy" in locals():
@@ -39,6 +40,7 @@ if "bpy" in locals():
     importlib.reload(brush_import)
     importlib.reload(color_wheel)
     importlib.reload(painting)
+    importlib.reload(bake)
 
 import bpy  # noqa: E402  (marks a reload on the next import)
 
@@ -48,6 +50,7 @@ def register():
     operators.register()
     ui.register()
     painting.register()
+    bake.register()
     preferences.register_keymaps()
     painting.register_keymaps()
 
@@ -55,6 +58,7 @@ def register():
 def unregister():
     painting.unregister_keymaps()
     preferences.unregister_keymaps()
+    bake.unregister()
     painting.unregister()
     ui.unregister()
     operators.unregister()

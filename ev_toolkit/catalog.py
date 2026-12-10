@@ -136,6 +136,7 @@ ACTIONS: Tuple[Action, ...] = (
     Action("COPY_RENDER_SETTINGS", 22, "scene.copy_render_settings_to_all_scenes", "Copy Render Settings to All Scenes", 'SCENE_DATA', GROUP_SCENE),
     Action("SCALE_PROXY", 23, "object.world_scale_proxy", "Add / Apply Scale Proxy", 'ARMATURE_DATA', GROUP_SCENE, _scale_proxy_label),
     Action("PAINT_SELECTED", 25, "paint.ev_paint_selected", "Paint Selected Object", 'BRUSH_DATA', GROUP_SCENE),
+    Action("BAKE_TO_TEXTURE", 84, "object.ev_bake_to_texture", "Bake Selected to Texture", 'RENDER_STILL', GROUP_SCENE),
     Action("SCALE_PROXY_REMOVE", 24, "object.world_scale_proxy_remove", "Remove Scale Proxy", 'X', GROUP_SCENE,
            show_fn=_has_scale_proxy),
     # Collections

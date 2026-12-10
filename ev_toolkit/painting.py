@@ -374,6 +374,7 @@ def _draw_object_textures(layout, context):
     row = box.row(align=True)
     row.operator(PAINT_OT_ev_save_textures.bl_idname, text="Save Painted", icon='FILE_TICK')
     row.operator("paint.add_texture_paint_slot", text="New Texture", icon='ADD')
+    box.operator("object.ev_bake_to_texture", text="Bake Procedural to Texture", icon='RENDER_STILL')
 
 
 def _draw_paint_panel(layout, context):
@@ -499,7 +500,8 @@ class VIEW3D_PT_ev_paint(bpy.types.Panel):
                 text=f"Paint {obj.name}" if obj else "Paint Selected Object", icon='BRUSH_DATA',
             )
             if obj is not None and not object_textures(obj):
-                self.layout.label(text="It has no image textures yet", icon='INFO')
+                self.layout.label(text="No image textures yet: bake its procedural color first", icon='INFO')
+            self.layout.operator("object.ev_bake_to_texture", text="Bake Selected to Texture", icon='RENDER_STILL')
             return
         _draw_paint_panel(self.layout, context)
 

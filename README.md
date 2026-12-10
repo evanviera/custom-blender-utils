@@ -82,6 +82,20 @@ then lists only that object's textures: click one to paint it, **Save Painted**
 writes changed image files (new or packed images are packed into the .blend),
 **New Texture** adds one.
 
+**Bake Selected to Texture** (EV Paint sidebar, Utilities menu) turns procedural
+materials into textures you can paint. For each selected mesh it bakes whatever
+feeds the shader's color (a Principled BSDF's Base Color, or a simpler shader's
+Color) into one image per object, at 512 to 8K. The bake goes through a temporary
+emission shader, so lighting and metallic don't affect it. The baked image then
+replaces the procedural nodes in the color input; those nodes stay in the
+material, unplugged. Images are saved to `baked_textures/` next to the .blend (or
+packed if it's unsaved). Then it starts painting the active object.
+- Objects without UVs are Smart UV Projected first (an option).
+- A material another object also uses gets copied for the baked object, so the
+  other object keeps its look.
+- Already-baked objects are skipped; **Re-bake** bakes from the procedural nodes
+  again and replaces the image, painting included.
+
 In Texture Paint mode (3D View or Image Editor):
 
 - **Import Photoshop Brushes**: File → Import → Photoshop Brushes (.abr), or the
