@@ -83,12 +83,16 @@ writes changed image files (new or packed images are packed into the .blend),
 **New Texture** adds one.
 
 **Bake Selected to Texture** (EV Paint sidebar, Utilities menu) turns procedural
-materials into textures you can paint. For each selected mesh it bakes whatever
-feeds the shader's color (a Principled BSDF's Base Color, or a simpler shader's
-Color) into one image per object, at 512 to 8K. The bake goes through a temporary
-emission shader, so lighting and metallic don't affect it. The baked image then
-replaces the procedural nodes in the color input; those nodes stay in the
-material, unplugged. Images are saved to `baked_textures/` next to the .blend (or
+materials into textures you can paint. For each selected mesh it bakes the
+material's color (Cycles' diffuse color pass, so no lighting) into one image per
+object, at 512 to 8K, and wires it in:
+- A shader with a color input (Principled Base Color, or Color): the image
+  replaces what fed that input, on every output using it (EEVEE and Cycles
+  outputs included). Metallic doesn't darken the bake.
+- A Mix Shader, node group or similar: the image goes into a new Principled BSDF
+  that becomes the surface on every output.
+
+The replaced nodes stay in the material, unplugged. Images are saved to `baked_textures/` next to the .blend (or
 packed if it's unsaved). Then it starts painting the active object.
 - Objects without UVs are Smart UV Projected first (an option).
 - A material another object also uses gets copied for the baked object, so the

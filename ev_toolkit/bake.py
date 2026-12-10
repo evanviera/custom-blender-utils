@@ -1,14 +1,13 @@
 """Bake to Texture: turn each selected object's procedural color into an image to paint.
 
-For every material on an object, what feeds its shader's color (a Principled
-BSDF's Base Color, or the Color of a simpler shader) is baked through a temporary
-emission shader, so lighting plays no part, into one image per object on its UV
-map. The baked image node is then wired into that color input in place of the
-procedural nodes, which stay in the material, unplugged, so Re-bake can use them
-again. Paint Selected then picks the baked image to paint.
+For every material on an object, its color is baked as Cycles' diffuse color pass
+(no lighting) into one image per object on its UV map: what feeds the shader's
+color input (Principled Base Color, or Color) through a temporary diffuse shader,
+or for a mix or group shader, the shader itself. The image then replaces the
+procedural color (see Materials below) and Paint Selected picks it to paint.
 
-Bakes use Cycles at one sample (emission needs no more) and restore the render
-engine, samples, selection and the materials' outputs afterwards.
+Bakes use Cycles at one sample and restore the render engine, samples,
+selection and the materials' active outputs afterwards.
 """
 
 import os
@@ -16,6 +15,7 @@ import os
 import bpy
 
 BAKED_NODE = "EV Baked Color"
+BAKED_SHADER = "EV Baked Shader"
 SOURCE_NODE_KEY = "ev_source_node"
 SOURCE_SOCKET_KEY = "ev_source_socket"
 TEXTURE_DIR = "//baked_textures"
@@ -30,31 +30,72 @@ RESOLUTIONS = [
 
 
 # --- Materials ---
+#
+# Two ways a material ends up using the bake:
+# - COLOR: its surface shader has a color input (Principled Base Color, or Color):
+#   the baked image goes into that input, on every output whose shader shares it.
+# - SHADER: the surface is a Mix Shader, a node group or similar: the image goes
+#   into a new Principled BSDF that replaces the surface on every output.
+# Either way the replaced nodes stay in the material, unplugged; the image node
+# (or the new shader) remembers them so Re-bake can bake from them again.
+
+NO_COLOR_SHADERS = {'GROUP', 'MIX_SHADER', 'ADD_SHADER'}
+
+
+def _outputs(tree):
+    return [n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL']
+
+
+def _render_output(tree):
+    """The output Cycles renders, and so bakes, with."""
+    return tree.get_output_node('CYCLES') or tree.get_output_node('ALL')
+
+
+def _surface_shader(output):
+    if output is None or not output.inputs["Surface"].is_linked:
+        return None
+    return output.inputs["Surface"].links[0].from_node
+
+
+def _color_input(shader):
+    if shader is None or shader.type in NO_COLOR_SHADERS:
+        return None
+    return shader.inputs.get("Base Color") or shader.inputs.get("Color")
+
 
 def _shader_color_input(mat):
-    """(shader node, its color input) of the material's surface, or (None, None)."""
-    tree = mat.node_tree
-    if tree is None:
+    """(surface shader node, its color input or None) of what Cycles renders."""
+    if mat.node_tree is None:
         return None, None
-    output = tree.get_output_node('CYCLES') or tree.get_output_node('ALL')
-    if output is None or not output.inputs["Surface"].is_linked:
-        return None, None
-    shader = output.inputs["Surface"].links[0].from_node
-    color = shader.inputs.get("Base Color") or shader.inputs.get("Color")
-    return (shader, color) if color is not None else (shader, None)
+    shader = _surface_shader(_render_output(mat.node_tree))
+    return shader, _color_input(shader)
 
 
 def _baked_node(mat):
     return mat.node_tree.nodes.get(BAKED_NODE) if mat.node_tree else None
 
 
+def _baked_shader(mat):
+    return mat.node_tree.nodes.get(BAKED_SHADER) if mat.node_tree else None
+
+
 def is_baked(mat) -> bool:
-    """True if the baked image already feeds the material's color."""
+    """True if the baked image already drives what the material renders."""
+    shader, color = _shader_color_input(mat)
+    if shader is not None and shader == _baked_shader(mat):
+        return True
     node = _baked_node(mat)
-    if node is None:
-        return False
-    _shader, color = _shader_color_input(mat)
-    return color is not None and color.is_linked and color.links[0].from_node == node
+    return node is not None and color is not None and color.is_linked and color.links[0].from_node == node
+
+
+def _stored_socket(mat, holder):
+    """The output socket a baked node remembers it replaced, if that node still exists."""
+    src = mat.node_tree.nodes.get(holder.get(SOURCE_NODE_KEY, "")) if holder is not None else None
+    if src is not None:
+        for socket in src.outputs:
+            if socket.identifier == holder.get(SOURCE_SOCKET_KEY):
+                return socket
+    return None
 
 
 def _color_source(mat, color):
@@ -63,13 +104,13 @@ def _color_source(mat, color):
     node = _baked_node(mat)
     if color.is_linked and color.links[0].from_node != node:
         return color.links[0].from_socket
-    if node is not None:
-        src = mat.node_tree.nodes.get(node.get(SOURCE_NODE_KEY, ""))
-        if src is not None:
-            for socket in src.outputs:
-                if socket.identifier == node.get(SOURCE_SOCKET_KEY):
-                    return socket
-    return None
+    return _stored_socket(mat, node)
+
+
+def _remember(holder, socket) -> None:
+    if socket is not None and SOURCE_NODE_KEY not in holder:
+        holder[SOURCE_NODE_KEY] = socket.node.name
+        holder[SOURCE_SOCKET_KEY] = socket.identifier
 
 
 def _make_materials_own(obj, report):
@@ -123,53 +164,100 @@ def _store_image(img) -> str:
 # --- Bake ---
 
 class _Setup:
-    """Temporary nodes that make one material emit its color for the bake."""
+    """Temporary nodes that make one material show only its color to the bake."""
 
     def __init__(self, mat, img):
         self.mat = mat
         tree = mat.node_tree
         nodes, links = tree.nodes, tree.links
-        self.shader, self.color = _shader_color_input(mat)
-        self.old_output = tree.get_output_node('CYCLES') or tree.get_output_node('ALL')
+        render_out = _render_output(tree)
+        shader = _surface_shader(render_out)
+        baked_shader = _baked_shader(mat)
 
         image_node = _baked_node(mat)
         if image_node is None:
             image_node = nodes.new("ShaderNodeTexImage")
             image_node.name = BAKED_NODE
             image_node.label = "Baked Color"
-            if self.shader is not None:
-                image_node.location = (self.shader.location.x - 320, self.shader.location.y + 220)
+            anchor = render_out or shader
+            if anchor is not None:
+                image_node.location = (anchor.location.x - 600, anchor.location.y + 300)
         image_node.image = img
         self.image_node = image_node
-        nodes.active = image_node  # the bake writes to the active image node
 
-        self.source = _color_source(mat, self.color) if self.color is not None else None
-        self.emission = nodes.new("ShaderNodeEmission")
-        self.emission.inputs["Strength"].default_value = 1.0
-        if self.source is not None:
-            links.new(self.source, self.emission.inputs["Color"])
-        elif self.color is not None:
-            self.emission.inputs["Color"].default_value = self.color.default_value
+        # What to bake, and which way to wire the result in.
+        self.color = None
+        self.source = None
+        if shader is not None and shader == baked_shader:
+            self.mode = 'SHADER'  # re-bake from the shader it replaced
+            self.source = _stored_socket(mat, baked_shader)
         else:
-            self.emission.inputs["Color"].default_value = mat.diffuse_color
-        self.output = nodes.new("ShaderNodeOutputMaterial")
-        self.output.target = 'ALL'
-        links.new(self.emission.outputs["Emission"], self.output.inputs["Surface"])
-        self.output.is_active_output = True
+            self.color = _color_input(shader)
+            if self.color is not None:
+                self.mode = 'COLOR'
+                self.source = _color_source(mat, self.color)
+            else:
+                self.mode = 'SHADER'
+                self.source = render_out.inputs["Surface"].links[0].from_socket if shader is not None else None
+
+        # A temporary Cycles output, the only active one, showing just the color.
+        self.was_active = {n.name: n.is_active_output for n in _outputs(tree)}
+        self.temp = []
+        out = nodes.new("ShaderNodeOutputMaterial")
+        out.target = 'CYCLES'
+        self.temp.append(out)
+        if self.mode == 'SHADER' and self.source is not None:
+            links.new(self.source, out.inputs["Surface"])
+        else:
+            diffuse = nodes.new("ShaderNodeBsdfDiffuse")
+            self.temp.append(diffuse)
+            if self.source is not None:
+                links.new(self.source, diffuse.inputs["Color"])
+            elif self.color is not None:
+                diffuse.inputs["Color"].default_value = self.color.default_value
+            else:
+                diffuse.inputs["Color"].default_value = mat.diffuse_color
+            links.new(diffuse.outputs["BSDF"], out.inputs["Surface"])
+        for n in _outputs(tree):
+            if n != out:
+                n.is_active_output = False
+        out.is_active_output = True
+        nodes.active = image_node  # the bake writes to the active image node
 
     def finish(self, connect: bool) -> None:
         tree = self.mat.node_tree
-        tree.nodes.remove(self.emission)
-        tree.nodes.remove(self.output)
-        if self.old_output is not None:
-            self.old_output.is_active_output = True
+        nodes, links = tree.nodes, tree.links
+        for n in self.temp:
+            nodes.remove(n)
+        for n in _outputs(tree):
+            n.is_active_output = self.was_active.get(n.name, False)
         node = self.image_node
-        if self.source is not None and SOURCE_NODE_KEY not in node:
-            node[SOURCE_NODE_KEY] = self.source.node.name
-            node[SOURCE_SOCKET_KEY] = self.source.identifier
-        if connect and self.color is not None:
-            tree.links.new(node.outputs["Color"], self.color)
-        tree.nodes.active = node
+        nodes.active = node
+        if not connect:
+            return
+
+        if self.mode == 'COLOR':
+            _remember(node, self.source)
+            links.new(node.outputs["Color"], self.color)
+            # The same color on other outputs (say, a separate EEVEE output).
+            for out in _outputs(tree):
+                color = _color_input(_surface_shader(out))
+                if color is None or color == self.color:
+                    continue
+                if self.source is not None and color.is_linked and color.links[0].from_socket == self.source:
+                    links.new(node.outputs["Color"], color)
+            return
+
+        shader = _baked_shader(self.mat)
+        if shader is None:
+            shader = nodes.new("ShaderNodeBsdfPrincipled")
+            shader.name = BAKED_SHADER
+            shader.label = "Baked Shader"
+            shader.location = (node.location.x + 300, node.location.y)
+        _remember(shader, self.source)
+        links.new(node.outputs["Color"], shader.inputs["Base Color"])
+        for out in _outputs(tree):
+            links.new(shader.outputs["BSDF"], out.inputs["Surface"])
 
 
 def _unwrap(context, obj) -> None:
@@ -311,12 +399,18 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
         setups = []
         try:
             for mat in mats:
-                setups.append(_Setup(mat, img))
-                if setups[-1].color is None:
-                    notes.append(f"{mat.name}: its shader has no color input; baked its viewport color")
+                already = is_baked(mat)
+                setup = _Setup(mat, img)
+                setups.append(setup)
+                if setup.mode == 'SHADER' and self.connect and not already:
+                    notes.append(
+                        f"{mat.name}: its surface has no single color input (a mix or group), so it now "
+                        f"uses a new Principled BSDF with the texture; the old shader is kept, unplugged"
+                    )
+            # Diffuse color only: no lighting, and the temporary nodes show just the color.
             bpy.ops.object.bake(
-                type='EMIT', margin=self.margin, margin_type='EXTEND', use_clear=True,
-                target='IMAGE_TEXTURES', use_selected_to_active=False,
+                type='DIFFUSE', pass_filter={'COLOR'}, margin=self.margin, margin_type='EXTEND',
+                use_clear=True, target='IMAGE_TEXTURES', use_selected_to_active=False,
             )
         except RuntimeError as exc:
             for setup in setups:
