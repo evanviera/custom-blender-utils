@@ -4,10 +4,19 @@ Foreground/background swatches, H/S/B sliders, and a hue ring around a fixed
 saturation/brightness triangle (pure hue on the right, white top left, black
 bottom left), as in Photoshop's Color panel with the Color Wheel option.
 
-It is drawn by draw handlers in the 3D View and the Image Editor while painting.
-Clicks reach it through a keymap item ahead of the paint stroke: its operator
-returns PASS_THROUGH when the click is not on the panel, so painting is unaffected.
-Dragging the panel's background moves it.
+Placement (preferences):
+- In the Sidebar (default): drawn inside the Color panel of the sidebar's EV Paint
+  tab, sized to the sidebar's width. The panel reserves the space; a draw handler
+  on the sidebar region paints the wheel there. It collapses, scrolls and hides
+  with that panel. Blender doesn't tell Python where a panel is, so the position
+  comes from the panel being first in its tab and from measured layout margins.
+- Floating: over the canvas, with a title bar to drag it by and an arrow that
+  collapses it to a small swatch bar.
+F6 hides it either way.
+
+Clicks reach it through keymap items ahead of the paint stroke (canvas) and in
+the editor's generic keymap (sidebar): the operator returns PASS_THROUGH when
+the click is not on the wheel, so painting and the sidebar are unaffected.
 
 H, S and B are those of the display (sRGB) color, as in Photoshop; Blender keeps
 paint colors scene-linear, so they are converted both ways.
@@ -31,11 +40,14 @@ SWATCH = 26
 LABEL_W = 14
 VALUE_W = 46
 BAR_H = 8
+HEADER_H = 20
+COLLAPSED_W = 110
 RING = 0.14  # ring thickness as a fraction of the wheel radius
-DEFAULT_OFFSET = (56.0, 120.0)  # from the canvas top right, clear of the navigation gizmo
+DEFAULT_OFFSET = (110.0, 60.0)  # from the canvas top right, left of the navigation gizmo
 
 BG_COLOR = (0.17, 0.17, 0.17, 0.94)
 FIELD_COLOR = (0.11, 0.11, 0.11, 1.0)
+HEADER_COLOR = (0.22, 0.22, 0.22, 0.96)
 TEXT_COLOR = (0.85, 0.85, 0.85, 1.0)
 OUTLINE = (0.05, 0.05, 0.05, 1.0)
 
@@ -44,10 +56,16 @@ class _State:
     hsv = (0.0, 0.0, 0.0)
     last_rgb: Optional[Tuple[float, float, float]] = None
     offset: Optional[Tuple[float, float]] = None  # (from right, from top), unscaled pixels
+    collapsed = False  # used only when the preferences can't be read
 
 
 state = _State()
 _handlers = []
+
+# Sidebar regions (by pointer) whose Color panel drew in the current redraw, and
+# those showing the wheel after their last redraw (so clicks know it's there).
+_panel_drawn = set()
+_panel_open = set()
 
 
 # --- Preferences ---
@@ -67,6 +85,54 @@ def _offset(context) -> Tuple[float, float]:
         prefs = _prefs(context)
         state.offset = tuple(prefs.paint_wheel_offset) if prefs else DEFAULT_OFFSET
     return state.offset
+
+
+def in_sidebar(context) -> bool:
+    prefs = _prefs(context)
+    return prefs is None or prefs.paint_wheel_placement == 'SIDEBAR'
+
+
+def _widget_unit(context) -> float:
+    system = context.preferences.system
+    return round(18 * system.ui_scale) + 2 * system.pixel_size
+
+
+def sidebar_frame(context, region) -> Tuple[float, float, float]:
+    """(left, top, width) of the first panel's content in a sidebar region, in region
+    pixels, top measured down from the top of the panel list (view y = 0).
+
+    Measured in Blender 5.2 with the panel first in a tabbed sidebar; linear in the
+    interface scale, with a part that follows the display's pixel size."""
+    system = context.preferences.system
+    u, px = system.ui_scale, system.pixel_size
+    left = 8 * px + 10 * u
+    right = 3.5 * px + 34 * u
+    top = 6 * px + 30 * u
+    return left, top, max(1.0, region.width - left - right)
+
+
+def sidebar_height(context, region=None) -> float:
+    """Space the sidebar Color panel reserves for the wheel."""
+    return Layout(context, region or context.region, sidebar=True).h
+
+
+def note_panel_drawn(context) -> None:
+    """Called by the sidebar Color panel's draw: it is open in this region."""
+    if context.region is not None:
+        _panel_drawn.add(context.region.as_pointer())
+
+
+def is_collapsed(context) -> bool:
+    prefs = _prefs(context)
+    return bool(prefs.paint_wheel_collapsed) if prefs else state.collapsed
+
+
+def set_collapsed(context, value: bool) -> None:
+    state.collapsed = value
+    prefs = _prefs(context)
+    if prefs is not None:
+        prefs.paint_wheel_collapsed = value
+        context.preferences.is_dirty = True
 
 
 def _store_offset(context) -> None:
@@ -158,7 +224,14 @@ def is_visible(context) -> bool:
     if prefs is not None and not prefs.paint_wheel_enabled:
         return False
     wm = context.window_manager
-    return bool(getattr(wm, "ev_show_color_wheel", True)) and is_paint_space(context)
+    if not (getattr(wm, "ev_show_color_wheel", True) and is_paint_space(context)):
+        return False
+    region = context.region
+    if region is None:
+        return False
+    if in_sidebar(context):
+        return region.type == 'UI' and region.as_pointer() in _panel_open
+    return region.type == 'WINDOW'
 
 
 def redraw_paint_areas(context) -> None:
@@ -173,31 +246,55 @@ def redraw_paint_areas(context) -> None:
 class Layout:
     """Positions of the panel's parts in region pixels (origin bottom left)."""
 
-    def __init__(self, context, region=None):
+    def __init__(self, context, region=None, sidebar=None):
         region = region or context.region
-        s = _scale(context)
+        self.docked = in_sidebar(context) if sidebar is None else sidebar
+        if self.docked:
+            left, top, width = sidebar_frame(context, region)
+            s = min(width / BASE_WIDTH, 1.8 * context.preferences.system.ui_scale)
+        else:
+            s = _scale(context)
         self.s = s
         self.pad = PAD * s
-        self.w = BASE_WIDTH * s
+        self.collapsed = is_collapsed(context) and not self.docked
+        self.header_h = 0.0 if self.docked else HEADER_H * s
+        full_w = BASE_WIDTH * s
+        self.w = COLLAPSED_W * s if self.collapsed else full_w
         self.row_h = ROW_H * s
         top_h = 3 * self.row_h
-        self.wheel_d = self.w - 2 * self.pad
-        self.h = self.pad + top_h + self.pad + self.wheel_d + self.pad
+        self.wheel_d = full_w - 2 * self.pad
+        if self.collapsed:
+            self.h = self.header_h
+        else:
+            self.h = self.header_h + self.pad * 0.6 + top_h + self.pad + self.wheel_d + self.pad
 
-        # Keep clear of the sidebar when it overlaps the canvas.
-        right_inset = 0.0
-        if context.preferences.system.use_region_overlap and context.area:
-            for r in context.area.regions:
-                if r.type == 'UI' and r.width > 1 and r.x + r.width >= region.x + region.width - 1:
-                    right_inset = r.width
+        if self.docked:
+            # Centered in the panel's content, following the sidebar's scrolling.
+            self.x = left + (width - self.w) / 2
+            top_y = region.view2d.view_to_region(0, -top, clip=False)[1] if region.type == 'UI' else region.height
+            self.y = top_y - self.h
+        else:
+            # Keep clear of the sidebar when it overlaps the canvas.
+            right_inset = 0.0
+            if context.preferences.system.use_region_overlap and context.area:
+                for r in context.area.regions:
+                    if r.type == 'UI' and r.width > 1 and r.x + r.width >= region.x + region.width - 1:
+                        right_inset = r.width
+            off_x, off_y = _offset(context)
+            x = region.width - right_inset - self.w - off_x * s
+            y = region.height - self.h - off_y * s
+            self.x = min(max(x, 0.0), max(0.0, region.width - self.w))
+            self.y = min(max(y, 0.0), max(0.0, region.height - self.h))
 
-        off_x, off_y = _offset(context)
-        x = region.width - right_inset - self.w - off_x * s
-        y = region.height - self.h - off_y * s
-        self.x = min(max(x, 0.0), max(0.0, region.width - self.w))
-        self.y = min(max(y, 0.0), max(0.0, region.height - self.h))
+        # Title bar: drag to move; the arrow at its right collapses / expands.
+        hy = self.y + self.h - self.header_h
+        self.header = (self.x, hy, self.w, self.header_h)
+        self.toggle = (self.x + self.w - self.header_h, hy, self.header_h, self.header_h)
+        mini = self.header_h * 0.55
+        self.mini_fg = (self.x + 6 * s, hy + (self.header_h - mini) / 2 + 2 * s, mini, mini)
+        self.mini_bg = (self.mini_fg[0] + mini * 0.45, self.mini_fg[1] - mini * 0.45 + s, mini, mini)
 
-        top = self.y + self.h - self.pad
+        top = hy - self.pad * 0.6
         sw = SWATCH * s
         self.fg = (self.x + self.pad, top - sw, sw, sw)
         bg_off = sw * 0.42
@@ -230,6 +327,10 @@ class Layout:
     def hit(self, mx: float, my: float) -> Optional[str]:
         if not self.contains(mx, my):
             return None
+        if self.header_h and _in_rect(self.toggle, mx, my):
+            return "TOGGLE"
+        if self.collapsed or (self.header_h and _in_rect(self.header, mx, my)):
+            return "PANEL"
         if _in_rect(self.fg, mx, my):
             return "FG"
         if _in_rect(self.bg, mx, my):
@@ -407,7 +508,12 @@ def draw_panel(context) -> None:
     rgb = _hsv(h, sat, val)
 
     gpu.state.blend_set('ALPHA')
-    _rounded_rect(lay.x, lay.y, lay.w, lay.h, 6 * s, BG_COLOR)
+    if not lay.docked:  # in the sidebar, the panel is the background
+        _rounded_rect(lay.x, lay.y, lay.w, lay.h, 6 * s, BG_COLOR)
+        _draw_header(lay, rgb, get_rgb(context, secondary=True))
+    if lay.collapsed:
+        gpu.state.blend_set('NONE')
+        return
 
     # Swatches: background behind, foreground in front.
     bg_rgb = get_rgb(context, secondary=True)
@@ -474,9 +580,41 @@ def draw_panel(context) -> None:
     gpu.state.blend_set('NONE')
 
 
+def _draw_header(lay: Layout, fg, bg) -> None:
+    s = lay.s
+    x, y, w, h = lay.header
+    _rounded_rect(x, y, w, h, 6 * s, HEADER_COLOR)
+    if lay.collapsed:
+        for rect, color in ((lay.mini_bg, bg), (lay.mini_fg, fg)):
+            rx, ry, rw, rh = rect
+            _rect(rx - s, ry - s, rw + 2 * s, rh + 2 * s, (0.6, 0.6, 0.6, 1.0))
+            _rect(rx, ry, rw, rh, (*color, 1.0))
+        text_x = lay.mini_bg[0] + lay.mini_bg[2] + 6 * s
+    else:
+        text_x = x + 8 * s
+    _text("Color", text_x, y + h / 2, 10.5 * s, (0.75, 0.75, 0.75, 1.0))
+    # Arrow: down when expanded (click to collapse), left when collapsed.
+    tx, ty, tw, th = lay.toggle
+    cx, cy, a = tx + tw / 2, ty + th / 2, 4 * s
+    if lay.collapsed:
+        tri = [(cx + a * 0.6, cy + a), (cx + a * 0.6, cy - a), (cx - a * 0.7, cy)]
+    else:
+        tri = [(cx - a, cy + a * 0.6), (cx + a, cy + a * 0.6), (cx, cy - a * 0.7)]
+    _tris(tri, color=(0.8, 0.8, 0.8, 1.0))
+
+
 def _draw_callback():
     context = bpy.context
-    if context.region is None or context.region.type != 'WINDOW' or not is_visible(context):
+    region = context.region
+    if region is not None and region.type == 'UI':
+        # The Color panel drew in this redraw (it is open and its tab is active).
+        key = region.as_pointer()
+        if key in _panel_drawn:
+            _panel_drawn.discard(key)
+            _panel_open.add(key)
+        else:
+            _panel_open.discard(key)
+    if not is_visible(context):
         return
     try:
         draw_panel(context)
@@ -487,7 +625,7 @@ def _draw_callback():
 # --- Operators ---
 
 class PAINT_OT_ev_color_wheel(bpy.types.Operator):
-    """Pick the paint color on the color panel, or move the panel by its background"""
+    """Pick the paint color on the color panel, move it by its title bar or background, or collapse it"""
 
     bl_idname = "paint.ev_color_wheel"
     bl_label = "Color Wheel"
@@ -495,9 +633,11 @@ class PAINT_OT_ev_color_wheel(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.region is not None and context.region.type == 'WINDOW' and is_visible(context)
+        return is_visible(context)
 
     def invoke(self, context, event):
+        if not is_visible(context):
+            return {'PASS_THROUGH'}
         lay = Layout(context)
         mx, my = event.mouse_region_x, event.mouse_region_y
         target = lay.hit(mx, my)
@@ -508,6 +648,12 @@ class PAINT_OT_ev_color_wheel(bpy.types.Operator):
             redraw_paint_areas(context)
             return {'FINISHED'}
         if target == "FG":
+            return {'FINISHED'}
+        if target == "PANEL" and lay.docked:
+            return {'PASS_THROUGH'}  # in the sidebar there's nothing to drag
+        if target == "TOGGLE":
+            set_collapsed(context, not is_collapsed(context))
+            redraw_paint_areas(context)
             return {'FINISHED'}
 
         self.target = target
@@ -581,17 +727,20 @@ def register():
         default=True,
     )
     for space in (bpy.types.SpaceView3D, bpy.types.SpaceImageEditor):
-        _handlers.append((space, space.draw_handler_add(_draw_callback, (), 'WINDOW', 'POST_PIXEL')))
+        _handlers.append((space, 'WINDOW', space.draw_handler_add(_draw_callback, (), 'WINDOW', 'POST_PIXEL')))
+        _handlers.append((space, 'UI', space.draw_handler_add(_draw_callback, (), 'UI', 'POST_PIXEL')))
     state.offset = None
 
 
 def unregister():
-    for space, handle in _handlers:
+    for space, region_type, handle in _handlers:
         try:
-            space.draw_handler_remove(handle, 'WINDOW')
+            space.draw_handler_remove(handle, region_type)
         except (ValueError, RuntimeError):
             pass
     _handlers.clear()
+    _panel_drawn.clear()
+    _panel_open.clear()
     del bpy.types.WindowManager.ev_show_color_wheel
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

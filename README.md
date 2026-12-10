@@ -99,12 +99,16 @@ In Texture Paint mode (3D View or Image Editor):
     (sidebar), Blender's unified size setting.
 - **Color panel**: H/S/B sliders, foreground/background swatches (click the
   background swatch to swap) and a hue ring around a saturation/brightness
-  triangle, drawn over the canvas. Drag its background to move it; Esc or
+  triangle. By default it sits in the **Color** panel at the top of the sidebar's
+  EV Paint tab, sized to the sidebar, so it collapses and hides with that panel.
+  Set it to **Floating** (in that panel or Preferences) to put it over the canvas:
+  drag its title bar to move it, click its arrow to collapse it. Esc or
   right-click while dragging undoes the change. F6 shows/hides it.
 - **Hotkeys** (Image Paint keymap, editable in Preferences → Painting): Alt-click
   sample color, E eraser (the active brush erasing to transparency), B brush,
-  1–9/0 opacity 10–100%, F6 color panel. Blender already has `[`/`]` for size and
-  X to swap colors.
+  1–9/0 opacity 10–100%, F6 color panel, Cmd-drag orbit in the 3D View (Blender
+  otherwise takes Cmd-click as "paint inverted" there). Blender already has
+  `[`/`]` for size and X to swap colors.
 
 ### Moving from Custom Utilities / ev_pies
 - The extension id changed (`custom_blender_utils` → `ev_toolkit`), so Blender sees
@@ -136,7 +140,8 @@ Edit → Preferences → Add-ons → EV Toolkit. Five tabs:
   and levels, Replace with Instance pivot and top-level, Reset Anchor anchor) and
   the Collection Stage: scene name, Update/Send options, and the layout a new
   stage starts with (each stage then keeps its own layout).
-- **Painting**: color panel on/off, size and position reset; the asset library
+- **Painting**: color panel on/off, placement (sidebar or floating), floating size,
+  collapse and position reset; the asset library
   Import Photoshop Brushes saves to by default; the Texture Paint hotkeys.
 
 Tool options set here are where each run starts; the redo panel still changes

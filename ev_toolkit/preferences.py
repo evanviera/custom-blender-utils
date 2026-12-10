@@ -550,7 +550,22 @@ class EVToolkitPreferences(bpy.types.AddonPreferences):
     paint_wheel_offset: FloatVectorProperty(
         name="Color Panel Position",
         description="Distance of the color panel from the canvas's top right corner (drag its background to move it)",
-        size=2, default=(56.0, 120.0),
+        size=2, default=(110.0, 60.0),
+    )
+    paint_wheel_placement: EnumProperty(
+        name="Placement",
+        description="Where the color panel goes",
+        items=[
+            ('SIDEBAR', "In the Sidebar",
+             "Inside the Color panel of the sidebar's EV Paint tab: it collapses and scrolls with that panel"),
+            ('FLOATING', "Floating", "Anywhere over the canvas: drag its title bar, collapse it with its arrow"),
+        ],
+        default='SIDEBAR',
+    )
+    paint_wheel_collapsed: BoolProperty(
+        name="Color Panel Collapsed",
+        description="Show the color panel collapsed to its title bar (click its arrow to toggle)",
+        default=False,
     )
     abr_library: StringProperty(
         name="Import To",
@@ -757,8 +772,12 @@ class EVToolkitPreferences(bpy.types.AddonPreferences):
         col.prop(self, "paint_wheel_enabled")
         sub = col.column()
         sub.active = self.paint_wheel_enabled
-        sub.prop(self, "paint_wheel_scale")
-        sub.operator("paint.ev_color_wheel_reset", text="Reset Position")
+        sub.prop(self, "paint_wheel_placement")
+        floating = sub.column()
+        floating.active = self.paint_wheel_placement == 'FLOATING'
+        floating.prop(self, "paint_wheel_scale")
+        floating.prop(self, "paint_wheel_collapsed", text="Collapsed")
+        floating.operator("paint.ev_color_wheel_reset", text="Reset Position")
 
         col = self._section(layout, "Import Photoshop Brushes", 'IMPORT')
         col.prop_search(self, "abr_library", context.preferences.filepaths, "asset_libraries", text="Import To")

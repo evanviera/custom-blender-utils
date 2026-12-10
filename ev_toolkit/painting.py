@@ -377,8 +377,6 @@ def _draw_object_textures(layout, context):
 
 
 def _draw_paint_panel(layout, context):
-    from . import preferences
-    prefs = preferences.get_prefs(context)
     paint = context.tool_settings.image_paint
     ups = paint.unified_paint_settings
     brush = paint.brush
@@ -409,16 +407,32 @@ def _draw_paint_panel(layout, context):
             for line in _wrap(brush.asset_data.description, 40):
                 col.label(text=line)
 
-    box = layout.box()
-    row = box.row()
-    row.prop(context.window_manager, "ev_show_color_wheel", text="Color Panel", icon='COLOR')
-    if prefs is not None:
-        row.prop(prefs, "paint_wheel_scale", text="Size")
-    row = box.row(align=True)
-    owner = ups if ups.use_unified_color or brush is None else brush
+
+
+def _draw_color_panel(layout, context):
+    from . import preferences
+    prefs = preferences.get_prefs(context)
+    wm = context.window_manager
+    if wm.ev_show_color_wheel and color_wheel.in_sidebar(context):
+        # Empty space the sidebar draw handler paints the wheel into.
+        color_wheel.note_panel_drawn(context)
+        col = layout.column()
+        col.scale_y = color_wheel.sidebar_height(context) / color_wheel._widget_unit(context)
+        col.label(text="")
+    paint = context.tool_settings.image_paint
+    ups = paint.unified_paint_settings
+    owner = ups if ups.use_unified_color or paint.brush is None else paint.brush
+    row = layout.row(align=True)
     row.prop(owner, "color", text="")
     row.operator("paint.brush_colors_flip", text="", icon='ARROW_LEFTRIGHT')
     row.prop(owner, "secondary_color", text="")
+    row = layout.row(align=True)
+    if prefs is not None:
+        row.prop(prefs, "paint_wheel_placement", text="")
+        if prefs.paint_wheel_placement == 'FLOATING':
+            row.prop(prefs, "paint_wheel_scale", text="Size")
+    if not wm.ev_show_color_wheel:
+        layout.prop(wm, "ev_show_color_wheel", text="Show Color Wheel (F6)", icon='HIDE_ON')
 
 
 def _wrap(text, width):
@@ -434,11 +448,42 @@ def _wrap(text, width):
     return lines
 
 
+class VIEW3D_PT_ev_paint_color(bpy.types.Panel):
+    bl_label = "Color"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "EV Paint"
+    bl_order = 0
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'PAINT_TEXTURE'
+
+    def draw(self, context):
+        _draw_color_panel(self.layout, context)
+
+
+class IMAGE_PT_ev_paint_color(bpy.types.Panel):
+    bl_label = "Color"
+    bl_space_type = 'IMAGE_EDITOR'
+    bl_region_type = 'UI'
+    bl_category = "EV Paint"
+    bl_order = 0
+
+    @classmethod
+    def poll(cls, context):
+        return context.space_data and context.space_data.ui_mode == 'PAINT'
+
+    def draw(self, context):
+        _draw_color_panel(self.layout, context)
+
+
 class VIEW3D_PT_ev_paint(bpy.types.Panel):
     bl_label = "Photoshop Painting"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "EV Paint"
+    bl_order = 1
 
     @classmethod
     def poll(cls, context):
@@ -464,6 +509,7 @@ class IMAGE_PT_ev_paint(bpy.types.Panel):
     bl_space_type = 'IMAGE_EDITOR'
     bl_region_type = 'UI'
     bl_category = "EV Paint"
+    bl_order = 1
 
     @classmethod
     def poll(cls, context):
@@ -484,6 +530,10 @@ def draw_import_menu(self, context):
 KEYMAP_ITEMS = (
     ("paint.ev_color_wheel", 'LEFTMOUSE', {"any": True}, {}, "Color panel clicks"),
     ("paint.sample_color", 'LEFTMOUSE', {"alt": True}, {}, "Sample color (Alt-click)"),
+    # Blender's own Cmd-click (paint inverted) comes before the 3D View keymap and so
+    # blocks Cmd-drag orbiting while painting. Only 3D View painting uses it; in the
+    # Image Editor the item doesn't apply and Cmd-click still paints.
+    ("view3d.rotate", 'LEFTMOUSE', {"oskey": True}, {}, "Orbit (Cmd-drag)"),
     ("paint.ev_eraser", 'E', {}, {"mode": 'ERASER'}, "Eraser"),
     ("paint.ev_eraser", 'B', {}, {"mode": 'BRUSH'}, "Brush"),
     ("wm.context_toggle", 'F6', {}, {"data_path": "window_manager.ev_show_color_wheel"}, "Show/hide color panel"),
@@ -500,6 +550,11 @@ KEYMAP_NAME = "Image Paint"
 addon_keymaps = []
 
 
+# Clicks on the color wheel in the sidebar: the editors' generic keymaps also run in
+# their sidebar region. Not listed in the preferences (they aren't hotkeys).
+SIDEBAR_KEYMAPS = (("3D View Generic", 'VIEW_3D'), ("Image Generic", 'IMAGE_EDITOR'))
+
+
 def register_keymaps():
     kc = bpy.context.window_manager.keyconfigs.addon
     if kc is None:
@@ -509,6 +564,10 @@ def register_keymaps():
         kmi = km.keymap_items.new(idname, type=key, value='PRESS', head=True, **mods)
         for name, value in props.items():
             setattr(kmi.properties, name, value)
+        addon_keymaps.append((km, kmi))
+    for name, space in SIDEBAR_KEYMAPS:
+        km = kc.keymaps.get(name) or kc.keymaps.new(name=name, space_type=space)
+        kmi = km.keymap_items.new("paint.ev_color_wheel", type='LEFTMOUSE', value='PRESS', any=True, head=True)
         addon_keymaps.append((km, kmi))
 
 
@@ -544,7 +603,9 @@ classes = (
     PAINT_OT_ev_import_abr,
     PAINT_OT_ev_eraser,
     PAINT_OT_ev_set_opacity,
+    VIEW3D_PT_ev_paint_color,
     VIEW3D_PT_ev_paint,
+    IMAGE_PT_ev_paint_color,
     IMAGE_PT_ev_paint,
 )
 
