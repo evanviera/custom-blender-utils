@@ -1,11 +1,12 @@
 """Add-on preferences for EV Toolkit.
 
-Four tabs:
+Five tabs:
 - Pie Menus: what goes in each of the eight directions of every pie, their hotkeys,
   icons, and Blender's own (global) pie behavior.
 - Interface: which menus and buttons the addon adds to Blender's UI.
 - Tools: the options tools start with (Measure, Geometry Nodes, Render).
 - Collections: the options collection tools and the Collection Stage start with.
+- Painting: the Texture Paint color panel, brush import and Photoshop-style hotkeys.
 
 Tool defaults: an operator option backed by a preference is declared with
 SKIP_SAVE (so Blender doesn't reuse the last run's value instead) and filled in from
@@ -17,7 +18,7 @@ from typing import Dict, NamedTuple, Tuple
 
 import bpy
 import rna_keymap_ui
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, StringProperty
 
 from . import catalog
 from . import functions as fn
@@ -348,6 +349,7 @@ class EVToolkitPreferences(bpy.types.AddonPreferences):
             ('INTERFACE', "Interface", "Menus and buttons added to Blender", 'WINDOW', 1),
             ('TOOLS', "Tools", "Options the general tools start with", 'TOOL_SETTINGS', 2),
             ('COLLECTIONS', "Collections", "Options the collection and stage tools start with", 'OUTLINER_COLLECTION', 3),
+            ('PAINTING', "Painting", "Texture Paint color panel, brush import and hotkeys", 'BRUSH_DATA', 4),
         ],
         default='PIES',
     )
@@ -534,6 +536,31 @@ class EVToolkitPreferences(bpy.types.AddonPreferences):
         name="Label Size", default=0.5, min=0.01, subtype='DISTANCE', unit='LENGTH',
     )
 
+    # Painting
+    paint_wheel_enabled: BoolProperty(
+        name="Color Panel",
+        description="Draw the Photoshop-style color panel over the canvas in Texture Paint (F6 hides it for the session)",
+        default=True,
+    )
+    paint_wheel_scale: FloatProperty(
+        name="Color Panel Size",
+        description="Size of the color panel, relative to the interface scale",
+        default=1.0, min=0.6, max=2.0, subtype='FACTOR',
+    )
+    paint_wheel_offset: FloatVectorProperty(
+        name="Color Panel Position",
+        description="Distance of the color panel from the canvas's top right corner (drag its background to move it)",
+        size=2, default=(56.0, 120.0),
+    )
+    abr_library: StringProperty(
+        name="Import To",
+        description=(
+            "Asset library Import Photoshop Brushes saves to by default, by name. "
+            "Empty: the current file only"
+        ),
+        default="",
+    )
+
     # --- Drawing ---
 
     def draw(self, context):
@@ -545,6 +572,7 @@ class EVToolkitPreferences(bpy.types.AddonPreferences):
             'INTERFACE': self._draw_interface,
             'TOOLS': self._draw_tools,
             'COLLECTIONS': self._draw_collections,
+            'PAINTING': self._draw_painting,
         }[self.tab](context, layout)
 
     @staticmethod
@@ -720,6 +748,34 @@ class EVToolkitPreferences(bpy.types.AddonPreferences):
         sub = col.column()
         sub.active = self.stage_labels
         sub.prop(self, "stage_label_size")
+
+
+    def _draw_painting(self, context, layout):
+        from . import painting
+
+        col = self._section(layout, "Color Panel", 'COLOR')
+        col.prop(self, "paint_wheel_enabled")
+        sub = col.column()
+        sub.active = self.paint_wheel_enabled
+        sub.prop(self, "paint_wheel_scale")
+        sub.operator("paint.ev_color_wheel_reset", text="Reset Position")
+
+        col = self._section(layout, "Import Photoshop Brushes", 'IMPORT')
+        col.prop_search(self, "abr_library", context.preferences.filepaths, "asset_libraries", text="Import To")
+        col.label(text="Empty keeps imported brushes in the current file only.")
+
+        box = layout.box()
+        box.label(text="Texture Paint Hotkeys", icon='KEYINGSET')
+        items = painting.user_keymap_items(context)
+        if not items:
+            box.label(text="Hotkeys appear here once the addon is enabled.")
+        kc = context.window_manager.keyconfigs.user
+        for desc, km, kmi in items:
+            row = box.row()
+            row.label(text=desc)
+            sub = row.column()
+            sub.context_pointer_set("keymap", km)
+            rna_keymap_ui.draw_kmi([], kc, km, kmi, sub, 0)
 
 
 def _add_pie_properties():

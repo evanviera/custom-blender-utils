@@ -17,6 +17,8 @@ Everyday modeling, selection and scene-management tools, with configurable pie m
 - Scale Proxy: rescale (and turn) a whole scene around a true-size 6 ft proxy character
 - Pie menus for axis-constrained Move / Rotate / Scale (G / R / S) and for
   selection (D: select linked in Object Mode, edge loops/rings in Edit Mode)
+- Photoshop-style texture painting: import Photoshop brushes (.abr), a Photoshop
+  color panel (hue ring and triangle) over the canvas, and Photoshop hotkeys
 
 ## Install
 
@@ -70,6 +72,31 @@ blender --command extension build --source-dir ev_toolkit --output-filepath ev-t
      sources) are left alone, so instances don't move twice. Animated transforms keep
      their keys and are reported.
 
+### Photoshop-style texture painting
+In Texture Paint mode (3D View or Image Editor):
+
+- **Import Photoshop Brushes**: File → Import → Photoshop Brushes (.abr), or the
+  **EV Paint** sidebar tab. Each preset becomes a brush asset with its tip image,
+  shown in the brush shelf. **Save To** keeps them in the current file or writes
+  them to an asset library (its `Photoshop Brushes` folder, `Photoshop/<set>`
+  catalog) so every file has them.
+  - Carried over: diameter, spacing, angle, roundness, flip, hardness (round tips),
+    opacity, flow, blend mode, pen pressure on size (with Minimum Diameter) and
+    opacity/flow, angle jitter, angle following the stroke, scattering, color jitter.
+  - Not carried over (Blender has no equivalent): size/roundness/count jitter,
+    dual brush, texture patterns, wet edges, noise, build-up, tilt, fade. Each
+    brush lists what it lost in its asset description, also shown in the sidebar.
+  - Brush sizes only differ per brush with **Same Size for All Brushes** off
+    (sidebar), Blender's unified size setting.
+- **Color panel**: H/S/B sliders, foreground/background swatches (click the
+  background swatch to swap) and a hue ring around a saturation/brightness
+  triangle, drawn over the canvas. Drag its background to move it; Esc or
+  right-click while dragging undoes the change. F6 shows/hides it.
+- **Hotkeys** (Image Paint keymap, editable in Preferences → Painting): Alt-click
+  sample color, E eraser (the active brush erasing to transparency), B brush,
+  1–9/0 opacity 10–100%, F6 color panel. Blender already has `[`/`]` for size and
+  X to swap colors.
+
 ### Moving from Custom Utilities / ev_pies
 - The extension id changed (`custom_blender_utils` → `ev_toolkit`), so Blender sees
   a new addon: disable the old “Custom Utilities” entry if it still shows, enable
@@ -78,7 +105,7 @@ blender --command extension build --source-dir ev_toolkit --output-filepath ev-t
   here, and it also replaced Blender's own Select Active Camera operator.
 
 ### Preferences
-Edit → Preferences → Add-ons → EV Toolkit. Four tabs:
+Edit → Preferences → Add-ons → EV Toolkit. Five tabs:
 
 - **Pie Menus**: every pie, grouped by the modes its hotkey works in. Each row
   shows the pie's hotkey and an on/off switch per mode (e.g. turn the G/R/S
@@ -100,6 +127,8 @@ Edit → Preferences → Add-ons → EV Toolkit. Four tabs:
   and levels, Replace with Instance pivot and top-level, Reset Anchor anchor) and
   the Collection Stage: scene name, Update/Send options, and the layout a new
   stage starts with (each stage then keeps its own layout).
+- **Painting**: color panel on/off, size and position reset; the asset library
+  Import Photoshop Brushes saves to by default; the Texture Paint hotkeys.
 
 Tool options set here are where each run starts; the redo panel still changes
 them for that run. (Before 0.4.0 these options remembered the last run instead.)

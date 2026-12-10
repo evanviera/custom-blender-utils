@@ -9,10 +9,10 @@ import importlib
 bl_info = {
     "name": "EV Toolkit",
     "author": "Evan Viera",
-    "version": (0, 6, 0),
+    "version": (0, 7, 0),
     "blender": (4, 5, 0),
-    "location": "3D View > Header menus (Utilities, Collections) and pie menus: V Utilities, C Collections, D Select, G/R/S Move/Rotate/Scale",
-    "description": "Everyday modeling, selection and scene-management tools with configurable pie menus.",
+    "location": "3D View > Header menus (Utilities, Collections) and pie menus: V Utilities, C Collections, D Select, G/R/S Move/Rotate/Scale; Texture Paint > Sidebar > EV Paint",
+    "description": "Everyday modeling, selection and scene-management tools with configurable pie menus, plus Photoshop-style texture painting.",
     "warning": "",
     "wiki_url": "",
     "category": "Interface",
@@ -23,6 +23,10 @@ from . import catalog
 from . import preferences
 from . import operators
 from . import ui
+from . import abr
+from . import brush_import
+from . import color_wheel
+from . import painting
 
 # If any of these modules were previously imported, reload them (dependencies first)
 if "bpy" in locals():
@@ -31,6 +35,10 @@ if "bpy" in locals():
     importlib.reload(preferences)
     importlib.reload(operators)
     importlib.reload(ui)
+    importlib.reload(abr)
+    importlib.reload(brush_import)
+    importlib.reload(color_wheel)
+    importlib.reload(painting)
 
 import bpy  # noqa: E402  (marks a reload on the next import)
 
@@ -39,11 +47,15 @@ def register():
     preferences.register()
     operators.register()
     ui.register()
+    painting.register()
     preferences.register_keymaps()
+    painting.register_keymaps()
 
 
 def unregister():
+    painting.unregister_keymaps()
     preferences.unregister_keymaps()
+    painting.unregister()
     ui.unregister()
     operators.unregister()
     preferences.unregister()
