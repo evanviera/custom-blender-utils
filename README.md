@@ -73,6 +73,15 @@ blender --command extension build --source-dir ev_toolkit --output-filepath ev-t
      their keys and are reported.
 
 ### Photoshop-style texture painting
+Select the object and click **Paint <object>** in the 3D View sidebar's **EV Paint**
+tab (or Utilities → Paint Selected Object). You paint straight on the model in the
+3D View: it switches to Texture Paint on the object's own material textures (its
+base color first, never some other image left as the paint canvas), shows the
+texture in any Image Editor, and turns on textured Solid shading. The sidebar
+then lists only that object's textures: click one to paint it, **Save Painted**
+writes changed image files (new or packed images are packed into the .blend),
+**New Texture** adds one.
+
 In Texture Paint mode (3D View or Image Editor):
 
 - **Import Photoshop Brushes**: File → Import → Photoshop Brushes (.abr), or the

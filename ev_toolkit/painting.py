@@ -27,7 +27,163 @@ def _in_texture_paint(context) -> bool:
     return color_wheel.is_paint_space(context)
 
 
+# --- The active object's textures ---
+
+def _paint_object(context):
+    obj = context.active_object
+    return obj if obj is not None and obj.type == 'MESH' else None
+
+
+def object_textures(obj):
+    """(material slot index, material, image node, image) for each image on the object's materials."""
+    out, seen = [], set()
+    for index, slot in enumerate(obj.material_slots):
+        mat = slot.material
+        if mat is None or mat.node_tree is None:
+            continue
+        for node in mat.node_tree.nodes:
+            if node.type == 'TEX_IMAGE' and node.image is not None and node.image.name not in seen:
+                seen.add(node.image.name)
+                out.append((index, mat, node, node.image))
+    return out
+
+
+def _feeds_base_color(mat, node, depth: int = 4) -> bool:
+    """True if the node reaches a Principled BSDF's Base Color, directly or through a few nodes."""
+    links = mat.node_tree.links
+    frontier = [
+        link.from_node for link in links
+        if link.to_node.type == 'BSDF_PRINCIPLED' and link.to_socket.identifier == "Base Color"
+    ]
+    for _ in range(depth):
+        if node in frontier:
+            return True
+        frontier = [link.from_node for link in links if link.to_node in frontier]
+    return False
+
+
+def _default_texture(obj, textures):
+    """The texture to paint first: the active material's base color, else its first image."""
+    active = obj.active_material_index
+    ordered = sorted(textures, key=lambda t: (t[0] != active, not _feeds_base_color(t[1], t[2])))
+    return ordered[0] if ordered else None
+
+
+def active_paint_image(context):
+    """The image strokes go to: the active material's paint slot, or the single canvas."""
+    paint = context.tool_settings.image_paint
+    if paint.mode == 'IMAGE':
+        return paint.canvas
+    obj = _paint_object(context)
+    mat = obj.active_material if obj else None
+    if mat is None or not mat.texture_paint_images:
+        return None
+    index = min(mat.paint_active_slot, len(mat.texture_paint_images) - 1)
+    return mat.texture_paint_images[index]
+
+
+def _show_in_image_editors(context, image) -> None:
+    for window in context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == 'IMAGE_EDITOR':
+                space = area.spaces.active
+                if space.image is None or space.image.type not in {'RENDER_RESULT', 'COMPOSITING'}:
+                    space.image = image
+                area.tag_redraw()
+
+
 # --- Operators ---
+
+class PAINT_OT_ev_paint_selected(bpy.types.Operator):
+    """Paint directly on the active object, on its own material textures (its base color first)"""
+
+    bl_idname = "paint.ev_paint_selected"
+    bl_label = "Paint Selected Object"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    image: StringProperty(
+        name="Texture",
+        description="Image to paint. Empty: the object's base color texture",
+        default="",
+        options={'SKIP_SAVE'},
+    )
+
+    @classmethod
+    def poll(cls, context):
+        if _paint_object(context) is None:
+            cls.poll_message_set("Select a mesh object")
+            return False
+        return context.mode in {'OBJECT', 'PAINT_TEXTURE'}
+
+    def execute(self, context):
+        obj = _paint_object(context)
+        if context.mode != 'PAINT_TEXTURE':
+            bpy.ops.object.mode_set(mode='TEXTURE_PAINT')
+        paint = context.tool_settings.image_paint
+        paint.mode = 'MATERIAL'  # the object's own textures, not one fixed image
+
+        textures = object_textures(obj)
+        if not textures:
+            self.report({'WARNING'}, f"'{obj.name}' has no image textures yet: use New Texture in the EV Paint sidebar")
+            return {'FINISHED'}
+        if not obj.data.uv_layers:
+            self.report({'WARNING'}, f"'{obj.name}' has no UV map, so its textures can't be painted")
+
+        chosen = next((t for t in textures if t[3].name == self.image), None) if self.image else None
+        chosen = chosen or _default_texture(obj, textures)
+        slot_index, mat, node, image = chosen
+
+        obj.active_material_index = slot_index
+        mat.node_tree.nodes.active = node
+        images = list(mat.texture_paint_images)
+        if image in images:
+            mat.paint_active_slot = images.index(image)
+        _show_in_image_editors(context, image)
+
+        space = context.space_data
+        if space is not None and space.type == 'VIEW_3D' and space.shading.type == 'SOLID' \
+                and space.shading.color_type != 'TEXTURE':
+            space.shading.color_type = 'TEXTURE'  # show the texture being painted
+        self.report({'INFO'}, f"Painting '{image.name}' on '{obj.name}'")
+        return {'FINISHED'}
+
+
+class PAINT_OT_ev_save_textures(bpy.types.Operator):
+    """Save the painted (changed) textures of the active object: image files are written over, packed and new images are packed into the .blend"""
+
+    bl_idname = "paint.ev_save_textures"
+    bl_label = "Save Painted Textures"
+    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = _paint_object(context)
+        return obj is not None and any(t[3].is_dirty for t in object_textures(obj))
+
+    def execute(self, context):
+        saved, packed, failed = [], [], []
+        for _slot, _mat, _node, image in object_textures(_paint_object(context)):
+            if not image.is_dirty:
+                continue
+            try:
+                if image.packed_file is not None or image.source == 'GENERATED' or not image.filepath:
+                    image.pack()
+                    packed.append(image.name)
+                else:
+                    image.save()
+                    saved.append(image.name)
+            except RuntimeError as exc:
+                failed.append(f"{image.name} ({exc})")
+        parts = []
+        if saved:
+            parts.append(f"saved {', '.join(saved)}")
+        if packed:
+            parts.append(f"packed {', '.join(packed)} into the .blend (save the file to keep them)")
+        if failed:
+            self.report({'ERROR'}, f"Couldn't save {', '.join(failed)}")
+        if parts:
+            self.report({'INFO'}, "; ".join(parts).capitalize())
+        return {'FINISHED'} if not failed else {'CANCELLED'}
 
 class PAINT_OT_ev_import_abr(bpy.types.Operator, ImportHelper):
     """Import Photoshop brushes (.abr) as Texture Paint brush assets"""
@@ -185,6 +341,41 @@ class PAINT_OT_ev_set_opacity(bpy.types.Operator):
 
 # --- Sidebar ---
 
+def _draw_object_textures(layout, context):
+    """What gets painted: the active object's textures, one click to switch."""
+    obj = _paint_object(context)
+    box = layout.box()
+    if obj is None:
+        box.label(text="Select a mesh object to paint", icon='INFO')
+        return
+    box.label(text=obj.name, icon='OBJECT_DATA')
+    paint = context.tool_settings.image_paint
+    textures = object_textures(obj)
+
+    if paint.mode == 'IMAGE':
+        warn = box.column(align=True)
+        warn.alert = True
+        canvas = paint.canvas.name if paint.canvas else "no image"
+        warn.label(text=f"Painting one fixed image: {canvas}", icon='ERROR')
+        warn.operator(PAINT_OT_ev_paint_selected.bl_idname, text="Paint This Object's Textures", icon='BRUSH_DATA')
+
+    if not textures:
+        box.label(text="No image textures on its materials")
+    else:
+        current = active_paint_image(context) if paint.mode == 'MATERIAL' else None
+        col = box.column(align=True)
+        for _slot, _mat, _node, image in textures:
+            label = image.name + ("  •  unsaved" if image.is_dirty else "")
+            op = col.operator(
+                PAINT_OT_ev_paint_selected.bl_idname, text=label,
+                icon='IMAGE_DATA', depress=image == current,
+            )
+            op.image = image.name
+    row = box.row(align=True)
+    row.operator(PAINT_OT_ev_save_textures.bl_idname, text="Save Painted", icon='FILE_TICK')
+    row.operator("paint.add_texture_paint_slot", text="New Texture", icon='ADD')
+
+
 def _draw_paint_panel(layout, context):
     from . import preferences
     prefs = preferences.get_prefs(context)
@@ -192,6 +383,7 @@ def _draw_paint_panel(layout, context):
     ups = paint.unified_paint_settings
     brush = paint.brush
 
+    _draw_object_textures(layout, context)
     layout.operator(PAINT_OT_ev_import_abr.bl_idname, text="Import Photoshop Brushes", icon='IMPORT')
 
     if brush is not None:
@@ -250,9 +442,20 @@ class VIEW3D_PT_ev_paint(bpy.types.Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'PAINT_TEXTURE'
+        return context.mode in {'PAINT_TEXTURE', 'OBJECT'}
 
     def draw(self, context):
+        if context.mode == 'OBJECT':
+            obj = _paint_object(context)
+            col = self.layout.column()
+            col.scale_y = 1.5
+            col.operator(
+                PAINT_OT_ev_paint_selected.bl_idname,
+                text=f"Paint {obj.name}" if obj else "Paint Selected Object", icon='BRUSH_DATA',
+            )
+            if obj is not None and not object_textures(obj):
+                self.layout.label(text="It has no image textures yet", icon='INFO')
+            return
         _draw_paint_panel(self.layout, context)
 
 
@@ -336,6 +539,8 @@ def user_keymap_items(context):
 
 
 classes = (
+    PAINT_OT_ev_paint_selected,
+    PAINT_OT_ev_save_textures,
     PAINT_OT_ev_import_abr,
     PAINT_OT_ev_eraser,
     PAINT_OT_ev_set_opacity,
