@@ -99,6 +99,7 @@ PIE_GRID = (
 KEYMAP_LABELS = {
     "Object Mode": "Object Mode",
     "Mesh": "Edit Mode (Mesh)",
+    "Image Paint": "Texture Paint",
 }
 
 
@@ -142,6 +143,20 @@ PIES = (
             "south_west": "RESET_ANCHOR",
             "south_east": "STAGE_SEND",
         },
+    ),
+    PieSpec(
+        "paint", "VIEW3D_MT_pie_paint_bake", "Paint & Bake Pie", 'Y', True,
+        {
+            "west": "SAVE_TEXTURES",
+            "east": "ERASER_TOGGLE",
+            "south": "BAKE_TO_TEXTURE",
+            "north": "PAINT_SELECTED",
+            "north_west": "BAKE_TRANSFER",
+            "north_east": "BAKE_PALETTE",
+            "south_west": "RELOAD_IMAGES",
+            "south_east": "COLOR_PANEL",
+        },
+        keymaps=("Object Mode", "Image Paint"),
     ),
     PieSpec(
         "select_linked", "VIEW3D_MT_pie_select_linked", "Select Linked Pie", 'D', False,
@@ -366,6 +381,11 @@ class EVToolkitPreferences(bpy.types.AddonPreferences):
     header_collections_menu: BoolProperty(
         name="Collections Menu",
         description="Show the Collections menu in the 3D View header",
+        default=True,
+    )
+    header_paint_menu: BoolProperty(
+        name="Paint & Bake Menu",
+        description="Show the Paint & Bake menu in the 3D View header",
         default=True,
     )
     render_copy_button: BoolProperty(
@@ -699,6 +719,7 @@ class EVToolkitPreferences(bpy.types.AddonPreferences):
         col = self._section(layout, "3D View Header", 'VIEW3D')
         col.prop(self, "header_utilities_menu")
         col.prop(self, "header_collections_menu")
+        col.prop(self, "header_paint_menu")
 
         col = self._section(layout, "Other Editors", 'WINDOW')
         col.prop(self, "render_copy_button")

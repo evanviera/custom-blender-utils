@@ -27,12 +27,25 @@ UTILITIES_MENU = (
     "ORIGIN_BOTTOM",
     "REMOVE_DUPLICATE_MATERIALS",
     "RELOAD_IMAGES",
-    "PAINT_SELECTED",
-    "BAKE_TO_TEXTURE",
     "COPY_RENDER_SETTINGS",
     None,
     "SCALE_PROXY",
     "SCALE_PROXY_REMOVE",
+)
+
+PAINT_MENU = (
+    "PAINT_SELECTED",
+    "SAVE_TEXTURES",
+    "RELOAD_IMAGES",
+    None,
+    "ERASER_TOGGLE",
+    "COLOR_PANEL",
+    "IMPORT_ABR",
+    None,
+    "BAKE_TO_TEXTURE",
+    "BAKE_PALETTE",
+    "BAKE_TRANSFER",
+    "BAKE_REBAKE",
 )
 
 COLLECTIONS_MENU = (
@@ -79,6 +92,15 @@ class CollectionsMenu(bpy.types.Menu):
         _draw_menu(self.layout, context, COLLECTIONS_MENU)
 
 
+class PaintMenu(bpy.types.Menu):
+    bl_label = "Paint & Bake"
+    bl_idname = "VIEW3D_MT_ev_paint_bake_menu"
+    bl_description = "EV Toolkit painting and baking tools"
+
+    def draw(self, context):
+        _draw_menu(self.layout, context, PAINT_MENU)
+
+
 def _draw_pie(layout, context, pie_id):
     pie = layout.menu_pie()
     icons = prefs_mod.pie_shows_icons(context, pie_id)
@@ -111,6 +133,8 @@ def draw_header_menus(self, context):
         layout.menu(UtilitiesMenu.bl_idname)
     if prefs is None or prefs.header_collections_menu:
         layout.menu(CollectionsMenu.bl_idname)
+    if prefs is None or prefs.header_paint_menu:
+        layout.menu(PaintMenu.bl_idname)
 
 
 # Outliner collection right-click menu: send the clicked (active) collection to the stage
@@ -133,6 +157,7 @@ def draw_render_properties_func(self, context):
 classes = (
     UtilitiesMenu,
     CollectionsMenu,
+    PaintMenu,
     *PIE_MENUS,
 )
 

@@ -19,6 +19,8 @@ Everyday modeling, selection and scene-management tools, with configurable pie m
   selection (D: select linked in Object Mode, edge loops/rings in Edit Mode)
 - Photoshop-style texture painting: import Photoshop brushes (.abr), a Photoshop
   color panel (hue ring and triangle) over the canvas, and Photoshop hotkeys
+- Paint & bake tools (own menu and pie): paint the selected object, save painted
+  textures, and bake procedural materials to textures or palettes
 
 ## Install
 
@@ -49,6 +51,10 @@ blender --command extension build --source-dir ev_toolkit --output-filepath ev-t
 - Collections menu: 3D View → Header → Collections
 - Collections pie: press `C` in Object Mode to open “Collections Pie”
   (circle select stays on `C` in other modes)
+- Paint & Bake menu: 3D View → Header → Paint & Bake
+- Paint & Bake pie: press `Y` in Object Mode or Texture Paint to open “Paint & Bake Pie”:
+  paint, save, brush/eraser and the color panel (in Texture Paint), and bake to
+  texture or palette, transfer or re-bake
 - Move / Rotate / Scale pies: `G` / `R` / `S` in Object Mode and mesh Edit Mode
 - Select Linked pie: `D` in Object Mode; Select Loops pie: `D` in mesh Edit Mode
 
@@ -74,7 +80,7 @@ blender --command extension build --source-dir ev_toolkit --output-filepath ev-t
 
 ### Photoshop-style texture painting
 Select the object and click **Paint <object>** in the 3D View sidebar's **EV Paint**
-tab (or Utilities → Paint Selected Object). You paint straight on the model in the
+tab (or Paint & Bake → Paint Selected Object, or `Y`). You paint straight on the model in the
 3D View: it switches to Texture Paint on the object's own material textures (its
 base color first, never some other image left as the paint canvas), shows the
 texture in any Image Editor, and turns on textured Solid shading. The sidebar
@@ -82,7 +88,7 @@ then lists only that object's textures: click one to paint it, **Save Painted**
 writes changed image files (new or packed images are packed into the .blend),
 **New Texture** adds one.
 
-**Bake Selected to Texture** (EV Paint sidebar, Utilities menu) turns procedural
+**Bake Selected to Texture** (EV Paint sidebar, Paint & Bake menu and pie) turns procedural
 materials into textures you can paint. For each selected mesh it bakes the
 material's color (Cycles' diffuse color pass, so no lighting) into one image per
 object, at 512 to 8K, and wires it in. **Bake From Shader** (default) starts at the

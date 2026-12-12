@@ -11,7 +11,7 @@ bl_info = {
     "author": "Evan Viera",
     "version": (0, 7, 0),
     "blender": (4, 5, 0),
-    "location": "3D View > Header menus (Utilities, Collections) and pie menus: V Utilities, C Collections, D Select, G/R/S Move/Rotate/Scale; Texture Paint > Sidebar > EV Paint",
+    "location": "3D View > Header menus (Utilities, Collections, Paint & Bake) and pie menus: V Utilities, C Collections, Y Paint & Bake, D Select, G/R/S Move/Rotate/Scale; Texture Paint > Sidebar > EV Paint",
     "description": "Everyday modeling, selection and scene-management tools with configurable pie menus, plus Photoshop-style texture painting.",
     "warning": "",
     "wiki_url": "",

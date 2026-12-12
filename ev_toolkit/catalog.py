@@ -60,6 +60,10 @@ def _is_light(context: bpy.types.Context) -> bool:
     return bool(obj and obj.type == 'LIGHT')
 
 
+def _in_texture_paint(context: bpy.types.Context) -> bool:
+    return context.mode == 'PAINT_TEXTURE'
+
+
 def _is_collection_instance(context: bpy.types.Context) -> bool:
     obj = _active_object(context)
     return bool(obj and obj.instance_type == 'COLLECTION' and obj.instance_collection)
@@ -81,6 +85,7 @@ class Action(NamedTuple):
 GROUP_OBJECT = "Object"
 GROUP_GEOMETRY_NODES = "Geometry Nodes"
 GROUP_SCENE = "Materials & Scene"
+GROUP_PAINT = "Paint & Bake"
 GROUP_COLLECTIONS = "Collections"
 GROUP_STAGE = "Collection Stage"
 GROUP_TRANSFORM = "Transform"
@@ -88,7 +93,7 @@ GROUP_SELECT_OBJECT = "Select (Object Mode)"
 GROUP_SELECT_MESH = "Select (Edit Mesh)"
 
 GROUPS = (
-    GROUP_OBJECT, GROUP_GEOMETRY_NODES, GROUP_SCENE, GROUP_COLLECTIONS, GROUP_STAGE,
+    GROUP_OBJECT, GROUP_GEOMETRY_NODES, GROUP_SCENE, GROUP_PAINT, GROUP_COLLECTIONS, GROUP_STAGE,
     GROUP_TRANSFORM, GROUP_SELECT_OBJECT, GROUP_SELECT_MESH,
 )
 
@@ -135,10 +140,24 @@ ACTIONS: Tuple[Action, ...] = (
     Action("RELOAD_IMAGES", 21, "image.reload_all_images", "Reload All Images", 'IMAGE_DATA', GROUP_SCENE),
     Action("COPY_RENDER_SETTINGS", 22, "scene.copy_render_settings_to_all_scenes", "Copy Render Settings to All Scenes", 'SCENE_DATA', GROUP_SCENE),
     Action("SCALE_PROXY", 23, "object.world_scale_proxy", "Add / Apply Scale Proxy", 'ARMATURE_DATA', GROUP_SCENE, _scale_proxy_label),
-    Action("PAINT_SELECTED", 25, "paint.ev_paint_selected", "Paint Selected Object", 'BRUSH_DATA', GROUP_SCENE),
-    Action("BAKE_TO_TEXTURE", 84, "object.ev_bake_to_texture", "Bake Selected to Texture", 'RENDER_STILL', GROUP_SCENE),
     Action("SCALE_PROXY_REMOVE", 24, "object.world_scale_proxy_remove", "Remove Scale Proxy", 'X', GROUP_SCENE,
            show_fn=_has_scale_proxy),
+    # Paint & Bake
+    Action("PAINT_SELECTED", 25, "paint.ev_paint_selected", "Paint Selected Object", 'BRUSH_DATA', GROUP_PAINT),
+    Action("SAVE_TEXTURES", 85, "paint.ev_save_textures", "Save Painted Textures", 'FILE_TICK', GROUP_PAINT),
+    Action("ERASER_TOGGLE", 86, "paint.ev_eraser", "Brush / Eraser", 'EVENT_TABLET_ERASER', GROUP_PAINT,
+           props=(("mode", 'TOGGLE'),), show_fn=_in_texture_paint),
+    Action("COLOR_PANEL", 87, "wm.context_toggle", "Show / Hide Color Panel", 'COLOR', GROUP_PAINT,
+           props=(("data_path", "window_manager.ev_show_color_wheel"),), show_fn=_in_texture_paint),
+    Action("IMPORT_ABR", 88, "paint.ev_import_abr", "Import Photoshop Brushes", 'IMPORT', GROUP_PAINT),
+    Action("BAKE_TO_TEXTURE", 84, "object.ev_bake_to_texture", "Bake Selected to Texture", 'RENDER_STILL', GROUP_PAINT,
+           props=(("bake_to", 'TEXTURE'),)),
+    Action("BAKE_PALETTE", 89, "object.ev_bake_to_texture", "Bake Selected to Palette", 'IMAGE_RGB', GROUP_PAINT,
+           props=(("bake_to", 'PALETTE'),)),
+    Action("BAKE_TRANSFER", 90, "object.ev_bake_to_texture", "Transfer Bake (New Size / UVs)", 'MOD_DATA_TRANSFER',
+           GROUP_PAINT, props=(("bake_to", 'TEXTURE'), ("already", 'TRANSFER'))),
+    Action("BAKE_REBAKE", 91, "object.ev_bake_to_texture", "Re-bake from Procedural Nodes", 'FILE_REFRESH',
+           GROUP_PAINT, props=(("bake_to", 'TEXTURE'), ("already", 'REBAKE'))),
     # Collections
     Action("EDIT_COLLECTION", 30, "collection.edit_instanced_collection", "Edit / Close Collection", 'OUTLINER_COLLECTION', GROUP_COLLECTIONS, _edit_collection_label),
     Action("DUPLICATE_COLLECTION", 31, "object.duplicate_instanced_collection", "Duplicate Collection", 'DUPLICATE', GROUP_COLLECTIONS),
