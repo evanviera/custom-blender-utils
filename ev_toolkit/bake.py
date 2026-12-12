@@ -6,11 +6,14 @@ color input (Principled Base Color, or Color) through a temporary diffuse shader
 or for a mix or group shader, the shader itself. The image then replaces the
 procedural color (see Materials below) and Paint Selected picks it to paint.
 
-By default each object gets its own UV map for the bake, EV Bake UV, unwrapped
-with Smart UV Project: existing UVs often overlap or repeat (tiled textures,
-mirrored halves), which a bake can't use. The existing maps are left as they are,
-still the render default, so other textures and UV-based procedurals don't change;
-only the baked image reads EV Bake UV, through a UV Map node. Re-bakes reuse it.
+By default each object gets its own UV map for the bake, EV Bake UV: existing UVs
+often overlap or repeat (tiled textures, mirrored halves), which a bake can't use.
+It is laid out like a UV packer would (see bake_uv): several unwraps are tried
+(the existing maps' own islands, charts grown over the surface, Smart UV Project),
+each packed tight at one texel density, and the one giving the surface the most
+pixels wins. The existing maps are left as they are, still the render default, so
+other textures and UV-based procedurals don't change; only the baked image reads
+EV Bake UV, through a UV Map node. Bakes reuse it; Re-bake lays it out anew.
 
 Bakes use Cycles at one sample and restore the render engine, samples,
 selection and the materials' active outputs afterwards.
@@ -20,6 +23,8 @@ import os
 from typing import NamedTuple
 
 import bpy
+
+from . import bake_uv
 
 BAKED_NODE = "EV Baked Color"
 BAKED_SHADER = "EV Baked Shader"
@@ -351,30 +356,38 @@ class _Setup:
         return len(doomed)
 
 
-def _bake_uv(obj, mode: str, margin: int, size: int):
+def _bake_uv(context, obj, mode: str, margin: int, size: int, relayout: bool = False, search: float = 0.0):
     """The UV map to bake onto, made active for the bake; (name, note) or (None, reason)."""
     uvs = obj.data.uv_layers
     if mode == 'EXISTING' and uvs.active is not None and uvs.active.name != BAKE_UV:
         return uvs.active.name, None
     layer = uvs.get(BAKE_UV)
-    if layer is not None:
+    if layer is not None and not relayout:
         uvs.active = layer
         return layer.name, None
-    if len(uvs) >= 8:
-        return None, "it already has 8 UV maps, Blender's limit (remove one, or bake with Existing UVs)"
-    render = next((u for u in uvs if u.active_render), None)
-    layer = uvs.new(name=BAKE_UV, do_init=False)
+    if layer is None:
+        if len(uvs) >= 8:
+            return None, "it already has 8 UV maps, Blender's limit (remove one, or bake with Existing UVs)"
+        render = next((u for u in uvs if u.active_render), None)
+        layer = uvs.new(name=BAKE_UV, do_init=False)
+        if render is not None:
+            render.active_render = True  # other textures keep their UVs
     uvs.active = layer
-    if render is not None:
-        render.active_render = True  # other textures keep their UVs
-    # Islands a little more than the bake margin apart, so margins don't bleed across.
-    island_margin = min(0.05, max(0.002, 1.5 * margin / size))
-    bpy.ops.object.mode_set(mode='EDIT')
-    bpy.ops.mesh.select_all(action='SELECT')
-    bpy.ops.uv.smart_project(angle_limit=1.15192, island_margin=island_margin, area_weight=0.0)
-    bpy.ops.object.mode_set(mode='OBJECT')  # (layer is stale after the mode switches)
-    obj.data.uv_layers.active = obj.data.uv_layers[BAKE_UV]
-    return BAKE_UV, f"unwrapped a new {BAKE_UV} map for the bake"
+    # Islands the bake margin apart: each one's margin meets its neighbour's halfway.
+    gap = max(2, margin) / size
+    best = bake_uv.lay_out(context, obj, BAKE_UV, gap, search)
+    obj.data.uv_layers.active = obj.data.uv_layers[BAKE_UV]  # (layer is stale after the mode switches)
+    if best is None:
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_all(action='SELECT')
+        bpy.ops.uv.smart_project(angle_limit=bake_uv.SMART_ANGLE, island_margin=gap, area_weight=0.0)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        obj.data.uv_layers.active = obj.data.uv_layers[BAKE_UV]
+        return BAKE_UV, f"unwrapped a new {BAKE_UV} map with Smart UV Project (no packed layout worked)"
+    note = f"laid out {BAKE_UV} from {best.label}, covering {best.coverage:.0%} of the texture"
+    if best.overlap > bake_uv.MAX_OVERLAP:
+        note += f" ({best.overlap:.1%} of the surface still overlaps: those faces share pixels)"
+    return BAKE_UV, note
 
 
 def _select_only(context, obj) -> None:
@@ -400,13 +413,20 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
         name="UVs",
         items=[
             ('NEW', "New Bake UVs",
-             f"Unwrap a dedicated {BAKE_UV} map (Smart UV Project) for the baked image only; "
-             "existing UV maps stay as they are and keep driving everything else. Re-bakes reuse it"),
+             f"Lay out a dedicated {BAKE_UV} map for the baked image only: the best of several unwraps "
+             "(existing maps' islands, grown charts, Smart UV Project), packed tight at one texel density. "
+             "Existing UV maps stay as they are and keep driving everything else. Re-bake lays it out anew"),
             ('EXISTING', "Existing UVs",
              "Bake onto the active UV map. Only for clean UVs: overlapping or repeating UVs (tiling, "
              "mirroring) bake the same pixels several times. Objects without UVs get new ones"),
         ],
         default='NEW',
+    )
+    pack_search: bpy.props.FloatProperty(
+        name="Pack Search", subtype='TIME_ABSOLUTE', unit='TIME_ABSOLUTE',
+        description=f"Seconds per object spent repacking a new {BAKE_UV} map tighter (a heuristic search, "
+                    "trying other island orders and turns); 0 packs once",
+        default=2.0, min=0.0, soft_max=10.0, max=60.0,
     )
     connect: bpy.props.BoolProperty(
         name="Use Baked Texture",
@@ -434,7 +454,8 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
     )
     rebake: bpy.props.BoolProperty(
         name="Re-bake Already Baked",
-        description="Bake again from the procedural nodes, replacing the baked image and anything painted on it",
+        description="Bake again from the procedural nodes, replacing the baked image and anything painted on it "
+                    f"(and laying out {BAKE_UV} anew)",
         default=False,
     )
     paint_after: bpy.props.BoolProperty(
@@ -456,6 +477,9 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
         layout.prop(self, "resolution", expand=True)
         layout.prop(self, "margin")
         layout.prop(self, "uv_mode", expand=True)
+        sub = layout.column()
+        sub.active = self.uv_mode == 'NEW'
+        sub.prop(self, "pack_search")
         layout.prop(self, "bake_from", expand=True)
         layout.prop(self, "connect")
         sub = layout.column()
@@ -526,7 +550,8 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
             return
 
         _select_only(context, obj)
-        uv_name, uv_note = _bake_uv(obj, self.uv_mode, self.margin, size)
+        uv_name, uv_note = _bake_uv(context, obj, self.uv_mode, self.margin, size, relayout=self.rebake,
+                                    search=self.pack_search)
         if uv_name is None:
             notes.append(f"{obj.name}: skipped, {uv_note}")
             return
