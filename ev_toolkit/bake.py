@@ -26,8 +26,9 @@ color is baked at every face corner into a color attribute (or, with Transfer, r
 from the object's baked image), grouped into a few colors, and each face's UVs on
 its own map, EV Palette UV, are moved onto its color or along a gradient strip.
 
-Bakes use Cycles at one sample and restore the render engine, samples,
-selection and the materials' active outputs afterwards.
+Bakes use Cycles at one sample, or RAY_SAMPLES when the shader has nodes that trace
+rays (Ambient Occlusion, Bevel), whose single samples are noise; then they restore
+the render engine, samples, selection and the materials' active outputs.
 """
 
 import os
@@ -127,11 +128,16 @@ def _baked_shader(mat):
 def find_target(mat, bake_from: str = 'SHADER'):
     """What to bake in the material and where the bake goes back in; None if it has no surface."""
     tree = mat.node_tree
-    socket = _surface_socket(_render_output(tree)) if tree else None
+    output = _render_output(tree) if tree else None
+    socket = _surface_socket(output)
+    via = output.inputs["Surface"] if socket is not None else None  # the shader input socket feeds
     baked_shader = _baked_shader(mat)
     for _ in range(64):
         if socket is None:
             return None
+        if socket.type != 'SHADER':
+            # A color plugged straight into a shader input (rendered as emission): bake that color.
+            return Target('COLOR', via.node, via, None)
         node = socket.node
         if node == baked_shader:
             return Target('SHADER', node, None, socket)
@@ -140,7 +146,8 @@ def find_target(mat, bake_from: str = 'SHADER'):
             return Target('COLOR', node, color, None)
         shader_inputs = _linked_shader_inputs(node)
         if bake_from == 'SHADER' and len(shader_inputs) == 1:
-            socket = shader_inputs[0].links[0].from_socket  # a post effect: look past it
+            via = shader_inputs[0]
+            socket = via.links[0].from_socket  # a post effect: look past it
             continue
         return Target('SHADER', node, None, socket)
     return None
@@ -241,6 +248,26 @@ class NothingToRebake(Exception):
     pass
 
 
+RAY_SAMPLES = 64  # Auto samples for shaders with ray-traced nodes: their noise is under 2/255 (p99)
+RAY_NODES = {'AMBIENT_OCCLUSION', 'BEVEL'}
+
+
+def _ray_nodes(mats) -> list:
+    """The names of the kinds of node that trace rays in the materials (their node groups included)."""
+    found, seen, stack = {}, set(), [m.node_tree for m in mats if m.node_tree]
+    while stack:
+        tree = stack.pop()
+        if tree in seen:
+            continue
+        seen.add(tree)
+        for n in tree.nodes:
+            if n.type in RAY_NODES and not n.mute:
+                found[n.type] = n.bl_rna.name
+            if n.type == 'GROUP' and n.node_tree:
+                stack.append(n.node_tree)
+    return sorted(found.values())
+
+
 class _Setup:
     """Temporary nodes that make one material show only its color to the bake."""
 
@@ -306,7 +333,7 @@ class _Setup:
             self.temp.append(diffuse)
             if self.source is not None:
                 links.new(self.source, diffuse.inputs["Color"])
-            elif self.color is not None:
+            elif self.color is not None and self.color.type != 'SHADER':  # (a shader input has no color)
                 diffuse.inputs["Color"].default_value = self.color.default_value
             else:
                 diffuse.inputs["Color"].default_value = mat.diffuse_color
@@ -596,6 +623,13 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
         default='TEXTURE',
     )
     resolution: bpy.props.EnumProperty(name="Resolution", items=RESOLUTIONS, default='2048')
+    samples: bpy.props.IntProperty(
+        name="Samples",
+        description="Cycles samples per pixel (or face corner, for a palette). 0 (Auto): 1 for plain procedural "
+                    f"nodes, {RAY_SAMPLES} when the shader has nodes that trace rays (Ambient Occlusion, Bevel), "
+                    "whose single samples are speckled noise. More is smoother and slower",
+        default=0, min=0, soft_max=4096, max=65536,
+    )
     margin: bpy.props.IntProperty(
         name="Margin", description="Pixels the bake extends past UV island edges, so seams don't show",
         default=16, min=0, max=64,
@@ -706,6 +740,7 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
             layout.prop(self, "palette_colors")
             layout.prop(self, "palette_gradients")
             layout.prop(self, "palette_cleanup")
+        layout.prop(self, "samples")
         layout.prop(self, "already", expand=True)
         if texture:
             sub = layout.column()
@@ -736,7 +771,6 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
         samples = scene.cycles.samples if hasattr(scene, "cycles") else None
         try:
             scene.render.engine = 'CYCLES'
-            scene.cycles.samples = 1
             for obj in objects:
                 self._bake_object(context, obj, size, notes, baked, done_meshes)
         finally:
@@ -779,6 +813,7 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
             notes.append(f"{obj.name}: skipped, no node material to bake")
             return
         transfer = self.already == 'TRANSFER' and _baked_image(mats) is not None
+        context.scene.cycles.samples = self.samples or 1  # a transfer only reads an image
         if transfer and self.bake_to == 'TEXTURE':
             self._transfer(context, obj, mats, size, notes, baked, done_meshes)
             return
@@ -791,6 +826,12 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
                 notes.insert(0, f"{gone.name}: its procedural nodes were deleted, nothing to re-bake "
                                 "(Transfer works without them)")
                 return
+            rays = [] if self.samples else _ray_nodes(mats)
+            if rays:
+                # One sample of a ray-traced node is speckled noise: average many.
+                context.scene.cycles.samples = RAY_SAMPLES
+                notes.append(f"{obj.name}: baked at {RAY_SAMPLES} samples to smooth its {' and '.join(rays)} "
+                             "(set Samples to change that)")
         if self.bake_to == 'PALETTE':
             self._palette(context, obj, mats, transfer, notes, baked, done_meshes)
             return

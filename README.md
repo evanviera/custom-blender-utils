@@ -95,6 +95,8 @@ everything plugged into the output instead.
   outputs included). Metallic doesn't darken the bake.
 - A Mix Shader, node group or similar: the image goes into a new Principled BSDF
   that becomes the surface on every output.
+- A color plugged straight into a shader input (an atmosphere group's, say): that
+  color is baked and the image takes its place.
 
 The replaced nodes stay in the material, unplugged, or with **Delete Old Nodes**
 are deleted (only those feeding nothing else; such objects can't be re-baked). Images are saved to `baked_textures/` next to the .blend (or
@@ -105,6 +107,12 @@ packed if it's unsaved). Then it starts painting the active object.
   break the bake. Existing UV maps stay as they are and still drive everything
   else; painting uses the bake map. **Existing UVs** bakes
   onto the active UV map instead, for objects whose UVs are already clean.
+- **Samples** (Auto): one Cycles sample per pixel is exact for plain procedural
+  nodes, but nodes that trace rays (Ambient Occlusion, Bevel) give speckled noise
+  at one sample, so materials with them bake at 64 samples (slower: about a minute
+  for a big terrain at 4K). Set a number to override it. The bake matches a Cycles
+  render of the material; EEVEE computes Ambient Occlusion (and Pointiness)
+  differently, so Material Preview can look a little different.
 - A material another object also uses gets copied for the baked object, so the
   other object keeps its look.
 - **Already Baked**: objects already baked are skipped by default.
