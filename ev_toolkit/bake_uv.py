@@ -336,10 +336,13 @@ def _project_failed(me, uv_name: str, geo: _Geometry, chart: np.ndarray) -> None
 # packed area smallest and squarest wins. A binary search finds the largest scale
 # at which every island fits. Islands are scaled together, never one by one.
 
-MAX_ISLANDS = 800  # more than this, Blender's packer alone (the bitmap packer gets slow)
+MAX_ISLANDS = 4000  # more than this, Blender's packer alone (the bitmap packer gets slow)
 GRID_MIN, GRID_MAX = 128, 512
 GRID_FINE = 1024  # the finest grid the search may switch to
 SCALE_STEPS = 6
+GUESS = 0.55  # coverage the bitmap packer tries first, with no layout to beat
+COARSE, FINE = 1.03, 1.01  # how near their largest scale candidates are packed; the winner then finer
+SMALL_MASK = 64  # an island covering at most this many cells is packed as its bounding rectangle
 LONG = 0.9  # islands longer than this many times the side of a square of all islands get cut
 
 
@@ -347,30 +350,43 @@ def _islands(uv: np.ndarray, geo: _Geometry, groups: Optional[np.ndarray] = None
     """Island of each face: faces sharing an edge whose UVs match on both sides (and, given
     groups, in the same group)."""
     q = np.round(uv.astype(np.float64) * 2.0 ** 20).astype(np.int64)
-    _keys, uvvert = np.unique(np.stack([geo.verts, q[:, 0], q[:, 1]], 1), axis=0, return_inverse=True)
-    uvvert = uvvert.ravel()
+    uvvert = _group(geo.verts.astype(np.int64), q[:, 0], q[:, 1])
     a, b = uvvert, uvvert[geo.next]
-    _edges, edge = np.unique(np.stack([np.minimum(a, b), np.maximum(a, b)], 1), axis=0, return_inverse=True)
-    edge = edge.ravel()
+    edge = _group(np.minimum(a, b), np.maximum(a, b))
     order = np.argsort(edge, kind="stable")
     se, sf = edge[order], geo.face[order]
     same = se[1:] == se[:-1]
     if groups is not None:
         same &= groups[sf[1:]] == groups[sf[:-1]]
-    parent = list(range(len(geo.starts)))
+    return _components(len(geo.starts), sf[:-1][same], sf[1:][same])
 
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
 
-    for f, g in zip(sf[:-1][same].tolist(), sf[1:][same].tolist()):
-        rf, rg = find(f), find(g)
-        if rf != rg:
-            parent[max(rf, rg)] = min(rf, rg)
-    roots = np.array([find(i) for i in range(len(parent))])
-    return np.unique(roots, return_inverse=True)[1].ravel()
+def _group(*keys: np.ndarray) -> np.ndarray:
+    """For rows of equal keys, one number each, from 0 (as np.unique(axis=0, return_inverse), quicker)."""
+    order = np.lexsort(keys[::-1])
+    new = np.zeros(len(order), bool)
+    new[0:1] = True
+    for k in keys:
+        s = k[order]
+        new[1:] |= s[1:] != s[:-1]
+    out = np.empty(len(order), np.int64)
+    out[order] = np.cumsum(new) - 1
+    return out
+
+
+def _components(count: int, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Connected components of count items joined in pairs (a[i], b[i]), numbered from 0."""
+    label = np.arange(count)
+    while True:
+        low = np.minimum(label[a], label[b])
+        new = label.copy()
+        np.minimum.at(new, a, low)
+        np.minimum.at(new, b, low)
+        new = new[new]  # pointer jumping: follow labels to their own labels
+        if np.array_equal(new, label):
+            break
+        label = new
+    return np.unique(label, return_inverse=True)[1].ravel()
 
 
 def _hull(points: np.ndarray) -> np.ndarray:
@@ -540,6 +556,8 @@ class _Packer:
             for dy in range(2 * r + 1):
                 for dx in range(2 * r + 1):
                     grown[dy:dy + h, dx:dx + w] |= m
+            if grown.size <= SMALL_MASK:  # too small for nesting into others to gain: a rectangle is quicker
+                grown[:] = True
             masks.append(grown)
         if len(self._cache) >= 4:
             self._cache.clear()
@@ -549,7 +567,14 @@ class _Packer:
     def _try(self, scale: float, order=None, rule: int = 0, tilt: bool = False):
         """Place every island at this scale: (frame, turns, cell x, cell y) per island, or None.
         order: islands in the order placed (default largest first); rule: which free spot wins
-        (see RULES); tilt: also try each island an eighth of a turn round (8 ways, not 4)."""
+        (see RULES); tilt: also try each island an eighth of a turn round (8 ways, not 4).
+
+        Free spots: for a rectangle, where a summed-area table of the cells taken says none is
+        taken under it (the table is kept up to date as islands go in); for any other shape,
+        its overlap with the cells taken at every position at once, by FFT. A half turn's
+        overlap is the convolution where no turn's is the correlation, so one transform of the
+        island and one of it a quarter turned give all four turns. Small islands (rectangles of
+        at most SMALL_MASK cells) go in last, see _place_small."""
         g = self.grid
         frames = [self._masks(scale)[0]] + ([self._masks(scale, True)[0]] if tilt else [])
         if any(max(m.shape) > g for m in frames[0]):
@@ -557,42 +582,55 @@ class _Packer:
         if order is None:
             order = sorted(range(self.count), key=lambda i: -frames[0][i].sum())
         occ = np.zeros((g, g), np.float32)
+        table = np.zeros((g + 1, g + 1))  # table[y, x]: cells taken above and left of (y, x)
         placed = [None] * self.count
-        for i in order:
-            spectrum = table = None
+        small = [i for i in order if frames[0][i].size <= SMALL_MASK]
+        for i in (i for i in order if frames[0][i].size > SMALL_MASK):
+            spectrum = None
             best = None
             for f, masks in enumerate(frames):
                 m = masks[i]
-                solid = m.all()
-                turns = ((0, 1) if m.shape[0] != m.shape[1] else (0,)) if solid else (0, 1, 2, 3)
-                for t in turns:
-                    mt = np.rot90(m, -t)
-                    h, w = mt.shape
-                    if h > g or w > g:
+                h, w = m.shape
+                if m.all():  # a rectangle
+                    for t in ((0, 1) if h != w else (0,)):
+                        mh, mw = (h, w) if t == 0 else (w, h)
+                        if mh > g or mw > g:
+                            continue
+                        hits = table[mh:, mw:] - table[:-mh, mw:] - table[mh:, :-mw] + table[:-mh, :-mw]
+                        best = _better(best, hits, rule, f, t, mw, mh, g)
+                    continue
+                if spectrum is None:
+                    spectrum = np.fft.rfft2(occ)
+                pads = np.zeros((2, g, g), np.float32)
+                pads[0, :h, :w] = m
+                pads[1, :w, :h] = np.rot90(m, -1)
+                shape = np.fft.rfft2(pads)
+                out = np.fft.irfft2(np.concatenate([spectrum * np.conj(shape), spectrum * shape]), s=(g, g))
+                for t in range(4):
+                    mh, mw = (h, w) if t % 2 == 0 else (w, h)
+                    if mh > g or mw > g:
                         continue
-                    if solid:  # a rectangle: free where the occupied count over it is 0
-                        if table is None:
-                            table = np.zeros((g + 1, g + 1))
-                            table[1:, 1:] = occ.cumsum(0).cumsum(1)
-                        hits = table[h:, w:] - table[:-h, w:] - table[h:, :-w] + table[:-h, :-w]
-                    else:  # any shape: overlap with what's placed, at every offset at once (FFT)
-                        if spectrum is None:
-                            spectrum = np.fft.rfft2(occ)
-                        pad = np.zeros((g, g), np.float32)
-                        pad[:h, :w] = mt
-                        hits = np.fft.irfft2(spectrum * np.conj(np.fft.rfft2(pad)), s=(g, g))[:g - h + 1, :g - w + 1]
-                    ys, xs = np.nonzero(hits < 0.5)
-                    if not ys.size:
-                        continue
-                    key = RULES[rule](xs, ys, w, h, g)
-                    j = int(np.argmin(key))
-                    if best is None or key[j] < best[0]:
-                        best = (key[j], f, t, int(xs[j]), int(ys[j]), mt)
+                    if t < 2:  # correlation: the overlap with the island's corner at (y, x)
+                        hits = out[t][:g - mh + 1, :g - mw + 1]
+                    else:  # convolution: the same, turned half round
+                        hits = out[t][mh - 1:, mw - 1:]
+                    best = _better(best, hits, rule, f, t, mw, mh, g)
             if best is None:
                 return None
-            _key, f, t, x, y, mt = best
-            occ[y:y + mt.shape[0], x:x + mt.shape[1]] += mt
+            _key, f, t, x, y = best
+            mt = np.rot90(frames[f][i], -t)
+            mh, mw = mt.shape
+            occ[y:y + mh, x:x + mw] += mt
+            # The table grows by the island's own summed-area table, held level past its far edges.
+            own = mt.astype(np.float64).cumsum(0).cumsum(1)
+            region = table[y + 1:, x + 1:]
+            region[:mh, :mw] += own
+            region[:mh, mw:] += own[:, -1:]
+            region[mh:, :mw] += own[-1:, :]
+            region[mh:, mw:] += own[-1, -1]
             placed[i] = (f, t, x, y)
+        if small and not _place_small(occ, frames[0], small, placed, rule, g):
+            return None
         return placed
 
     def finer(self) -> "_Packer":
@@ -643,8 +681,10 @@ class _Packer:
         """The scale these islands have in uv (a layout of them at one density)."""
         return float(np.sqrt(self.geo.uv_area(uv).sum() / self.area)) if self.area > 0.0 else 0.0
 
-    def pack(self, beat: float = 0.0) -> Optional[np.ndarray]:
-        """The packed UVs at the largest scale every island fits, if larger than beat; else None."""
+    def pack(self, beat: float = 0.0, precision: float = FINE) -> Optional[np.ndarray]:
+        """The packed UVs at the largest scale every island fits (to within precision, a ratio),
+        if larger than beat; else None. With nothing to beat, it starts from a typical coverage
+        (GUESS) and steps down until the islands fit."""
         if self.area <= 0.0 or self.count > MAX_ISLANDS:
             return None
         top = 1.0 / np.sqrt(self.area)
@@ -654,20 +694,20 @@ class _Packer:
             if fit[1] is None:
                 return None
         else:
-            fit, scale = None, top * 0.8
+            fit, scale = None, min(np.sqrt(GUESS / self.area), top * 0.98)
             while fit is None and scale > top * 0.05:
                 placed = self._try(scale)
                 if placed is not None:
                     fit = (scale, placed)
                 else:
-                    top, scale = scale, scale * 0.8
+                    top, scale = scale, scale * 0.85
             if fit is None:
                 return None
-            low = fit[0]
+        low = fit[0]
         for _ in range(SCALE_STEPS):
-            if top / low < 1.01:
+            if top / low < precision:
                 break
-            mid = (low + top) / 2
+            mid = (low + top) / 2 if top / low > 1.1 else np.sqrt(low * top)
             placed = self._try(mid)
             if placed is not None:
                 low, fit = mid, (mid, placed)
@@ -692,6 +732,63 @@ class _Packer:
         return uv
 
 
+def _place_small(occ, masks, small, placed, rule: int, g: int) -> bool:
+    """Place small rectangular islands into occ, filling placed; False if one doesn't fit.
+
+    Islands of one size go in together, largest sizes first: the free spots for the size (and
+    for it turned) are found once from a summed-area table and sorted by the rule, then each
+    island takes the first spot still free, and only spots overlapping it are struck off,
+    instead of the whole grid being searched again for every island."""
+    sizes = {}
+    for i in small:
+        h, w = masks[i].shape
+        sizes.setdefault((max(h, w), min(h, w)), []).append(i)
+    for a, b in sorted(sizes, key=lambda s: -s[0] * s[1]):
+        table = np.zeros((g + 1, g + 1))
+        table[1:, 1:] = occ.cumsum(0).cumsum(1)
+        ways = []
+        for oh, ow in {(a, b), (b, a)}:
+            if oh > g or ow > g:
+                continue
+            hits = table[oh:, ow:] - table[:-oh, ow:] - table[oh:, :-ow] + table[:-oh, :-ow]
+            ys, xs = np.nonzero(hits < 0.5)
+            key = RULES[rule](xs, ys, ow, oh, g)
+            by = np.argsort(key, kind="stable")
+            ways.append([oh, ow, xs[by].tolist(), ys[by].tolist(), key[by].tolist(), 0, np.zeros(hits.shape, bool)])
+        for i in sizes[(a, b)]:
+            best = None
+            for way in ways:
+                oh, ow, xs, ys, keys, at, struck = way
+                while at < len(xs) and struck[ys[at], xs[at]]:
+                    at += 1
+                way[5] = at
+                if at < len(xs) and (best is None or keys[at] < best[0]):
+                    best = (keys[at], way)
+            if best is None:
+                return False
+            way = best[1]
+            oh, ow = way[0], way[1]
+            x, y = way[2][way[5]], way[3][way[5]]
+            occ[y:y + oh, x:x + ow] += 1.0
+            placed[i] = (0, 0 if masks[i].shape == (oh, ow) else 1, x, y)
+            for other in ways:  # spots whose rectangle would overlap this one
+                h2, w2, struck = other[0], other[1], other[6]
+                struck[max(0, y - h2 + 1):y + oh, max(0, x - w2 + 1):x + ow] = True
+    return True
+
+
+def _better(best, hits, rule: int, f: int, t: int, w: int, h: int, g: int):
+    """best, or this turn's best free spot if it wins: (key, frame, turns, x, y)."""
+    ys, xs = np.nonzero(hits < 0.5)
+    if not ys.size:
+        return best
+    key = RULES[rule](xs, ys, w, h, g)
+    j = int(np.argmin(key))
+    if best is None or key[j] < best[0]:
+        return (key[j], f, t, int(xs[j]), int(ys[j]))
+    return best
+
+
 # Where each island goes among the free spots, lowest key first: (x, y) its corner, w x h its size.
 RULES = (
     lambda x, y, w, h, g: np.maximum(x + w, y + h) * (g * g) + y * g + x,  # smallest square, then lowest
@@ -702,31 +799,32 @@ RULES = (
 
 
 def _arrange(obj, uv_name: str, uv: np.ndarray, geo: _Geometry, gap: float,
-             groups: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
+             groups: Optional[np.ndarray] = None, precision: float = FINE) -> Optional[np.ndarray]:
     """uv packed into 0-1 at one texel density, or None: overlong islands cut, then packed by
-    Blender's packer, beaten by the bitmap packer where it can."""
+    the bitmap packer (to within precision of its largest scale), or by Blender's packer if
+    there are too many islands for it."""
     packer = _Packer(uv, geo, gap, groups)
     cut = packer.cut_long()
     if cut is not None:
         packer = _Packer(uv, geo, gap, cut if groups is None else groups * (int(cut.max()) + 1) + cut)
+    if packer.count <= MAX_ISLANDS:
+        packed = packer.pack(0.0, precision)
+        if packed is not None:
+            return packed
+    # Too many islands for the bitmap packer (or it failed): Blender's. Its concave packing
+    # can take half a minute on detailed islands, but packs closest.
     me = obj.data
     set_uv(me, uv_name, packer.points)  # islands apart (each moved on its own), at one density
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
-    # Blender's concave packing can take half a minute on detailed islands: with the bitmap
-    # packer to follow, its quick bounding-box packing is only the score to beat.
-    bitmap = packer.count <= MAX_ISLANDS
     bpy.ops.uv.pack_islands(
         udim_source='CLOSEST_UDIM', rotate=True, rotate_method='ANY', scale=True, merge_overlap=False,
-        margin_method='FRACTION', margin=gap / 2, pin=False, shape_method='AABB' if bitmap else 'CONCAVE',
+        margin_method='FRACTION', margin=gap / 2, pin=False, shape_method='CONCAVE',
     )
     bpy.ops.object.mode_set(mode='OBJECT')
     packed = get_uv(me, uv_name).astype(np.float64)
     packed -= np.floor((packed.min(0) + packed.max(0)) / 2)  # into the 0-1 tile, whichever UDIM tile it used
-    if not _inside(packed):  # it left some island out
-        packed = None
-    tighter = packer.pack(beat=packer.scale_of(packed) if packed is not None else 0.0) if bitmap else None
-    return packed if tighter is None else tighter
+    return packed if _inside(packed) else None  # (outside: it left some island out)
 
 
 def _inside(uv: np.ndarray) -> bool:
@@ -760,14 +858,14 @@ def _pack(obj, uv_name: str, geo: _Geometry, gap: float, label: str,
     uv = get_uv(me, uv_name)
     if not _usable(uv, geo):
         return None
-    uv = _arrange(obj, uv_name, uv, geo, gap)
+    uv = _arrange(obj, uv_name, uv, geo, gap, precision=COARSE)
     if uv is None:
         return None
     set_uv(me, uv_name, uv)
     overlapped = _overlapping(obj)
     if geo.area[overlapped].sum() > MAX_OVERLAP * geo.total and geo.density(uv) > to_beat:
         loose = np.where(overlapped, np.arange(len(overlapped)) + 1, 0)
-        unfolded = _arrange(obj, uv_name, uv, geo, gap, groups=loose)
+        unfolded = _arrange(obj, uv_name, uv, geo, gap, groups=loose, precision=COARSE)
         if unfolded is not None:
             set_uv(me, uv_name, unfolded)
             again = _overlapping(obj)
@@ -830,9 +928,21 @@ def lay_out(context, obj, uv_name: str, gap: float, search: float = 0.0) -> Opti
     layouts = [lay for lay in layouts if lay is not None and lay.density > 0.0]
     if not layouts:
         return None
+    def score(lay):
+        return lay.density * (EXISTING_BONUS if lay.existing else 1.0)
+
     clean = [lay for lay in layouts if lay.overlap <= MAX_OVERLAP]
     if clean:
-        best = max(clean, key=lambda lay: lay.density * (EXISTING_BONUS if lay.existing else 1.0))
+        # Candidates were packed only to within COARSE: the best, and any close enough that
+        # packing finer could put it ahead, are packed finer before one is chosen.
+        top = max(score(lay) for lay in clean)
+        for lay in [lay for lay in clean if score(lay) * COARSE ** 2 >= top]:
+            packer = _Packer(lay.uv, geo, gap)
+            finer = packer.pack(packer.scale_of(lay.uv), FINE)
+            if finer is not None:
+                done = lay._replace(uv=finer, density=geo.density(finer), coverage=float(geo.uv_area(finer).sum()))
+                layouts[layouts.index(lay)] = clean[clean.index(lay)] = done
+        best = max(clean, key=score)
     else:
         best = min(layouts, key=lambda lay: lay.overlap)
     tighter = _Packer(best.uv, geo, gap).search(best.uv, search)
