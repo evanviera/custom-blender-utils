@@ -99,15 +99,32 @@ everything plugged into the output instead.
 The replaced nodes stay in the material, unplugged, or with **Delete Old Nodes**
 are deleted (only those feeding nothing else; such objects can't be re-baked). Images are saved to `baked_textures/` next to the .blend (or
 packed if it's unsaved). Then it starts painting the active object.
-- **UVs**: by default each object gets its own **EV Bake UV** map (Smart UV
-  Project), used only by the baked image, so overlapping or tiled UVs don't
+- **UVs**: by default each object gets its own **EV Bake UV** map, used only
+  by the baked image and packed tight at one texel density (**Pack Search**:
+  seconds per object spent packing it tighter), so overlapping or tiled UVs don't
   break the bake. Existing UV maps stay as they are and still drive everything
-  else; re-bakes reuse the bake map, and painting uses it. **Existing UVs** bakes
+  else; painting uses the bake map. **Existing UVs** bakes
   onto the active UV map instead, for objects whose UVs are already clean.
 - A material another object also uses gets copied for the baked object, so the
   other object keeps its look.
-- Already-baked objects are skipped; **Re-bake** bakes from the procedural nodes
-  again and replaces the image, painting included.
+- **Already Baked**: objects already baked are skipped by default.
+  - **Transfer** keeps the baked image, painting included, and bakes it onto a
+    new UV layout and/or the chosen resolution, reading it through its old UVs.
+    It needs no procedural nodes, so it works after **Delete Old Nodes** too.
+  - **Re-bake** bakes from the procedural nodes again and replaces the image,
+    painting included.
+  - Either lays out **EV Bake UV** anew (with **Pack Search** seconds spent
+    packing it tighter); turn off **New UV Layout** to change only the size.
+- **Bake To Palette**: for big objects with few colors (terrain, rocks), a tiny
+  palette image (a few hundred pixels across) instead of a texture. The color is
+  sampled at every face corner, grouped into **Colors** palette colors, and each
+  face's UVs on its own **EV Palette UV** map are moved onto its color, as game
+  palette atlases do. With **Gradients**, a face can also blend between two
+  palette colors along a gradient strip, wherever that fits clearly better.
+  **Clean Up** smooths away specks. Recolor a strip in the image to recolor every
+  face using it. Detail smaller than a face is lost, and it isn't for painting.
+  **Transfer** turns an existing baked texture into a palette, or a palette back
+  into a texture.
 
 In Texture Paint mode (3D View or Image Editor):
 

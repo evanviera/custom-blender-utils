@@ -28,6 +28,7 @@ from . import brush_import
 from . import color_wheel
 from . import painting
 from . import bake_uv
+from . import bake_palette
 from . import bake
 
 # If any of these modules were previously imported, reload them (dependencies first)
@@ -42,6 +43,7 @@ if "bpy" in locals():
     importlib.reload(color_wheel)
     importlib.reload(painting)
     importlib.reload(bake_uv)
+    importlib.reload(bake_palette)
     importlib.reload(bake)
 
 import bpy  # noqa: E402  (marks a reload on the next import)

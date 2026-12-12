@@ -13,7 +13,18 @@ It is laid out like a UV packer would (see bake_uv): several unwraps are tried
 each packed tight at one texel density, and the one giving the surface the most
 pixels wins. The existing maps are left as they are, still the render default, so
 other textures and UV-based procedurals don't change; only the baked image reads
-EV Bake UV, through a UV Map node. Bakes reuse it; Re-bake lays it out anew.
+EV Bake UV, through a UV Map node. Bakes reuse it.
+
+An object already baked is skipped, or by Already Baked: Re-bake bakes its procedural
+nodes again (losing paint); Transfer bakes its current image, paint included, onto a
+new layout and/or size, reading the old image through the old UVs (no procedural
+nodes needed). Either lays out EV Bake UV anew unless New UV Layout is off.
+
+Bake To Palette (see bake_palette) instead gives each object a tiny palette image
+of flat colors and gradients, for big objects with few colors such as terrain: the
+color is baked at every face corner into a color attribute (or, with Transfer, read
+from the object's baked image), grouped into a few colors, and each face's UVs on
+its own map, EV Palette UV, are moved onto its color or along a gradient strip.
 
 Bakes use Cycles at one sample and restore the render engine, samples,
 selection and the materials' active outputs afterwards.
@@ -22,14 +33,19 @@ selection and the materials' active outputs afterwards.
 import os
 from typing import NamedTuple
 
+import numpy as np
+
 import bpy
 
-from . import bake_uv
+from . import bake_palette, bake_uv
 
 BAKED_NODE = "EV Baked Color"
 BAKED_SHADER = "EV Baked Shader"
 BAKE_UV = "EV Bake UV"
 UV_NODE = "EV Bake UV Map"
+PALETTE_UV = "EV Palette UV"
+SAMPLE_ATTR = "EV Palette Sample"  # the colors baked at each face corner, while a palette is made
+PREVIOUS_UV = "EV Bake UV Previous"  # the old layout, kept while a transfer reads it
 SOURCE_NODE_KEY = "ev_source_node"
 SOURCE_SOCKET_KEY = "ev_source_socket"
 TEXTURE_DIR = "//baked_textures"
@@ -249,11 +265,13 @@ class _Setup:
                 self.source = target.color.links[0].from_socket
             elif image_node is not None:  # re-bake
                 if image_node.get(DELETED_KEY):
-                    raise NothingToRebake(f"{mat.name}: its procedural nodes were deleted, nothing to re-bake")
+                    raise NothingToRebake(f"{mat.name}: its procedural nodes were deleted, nothing to re-bake "
+                                          "(Transfer works without them)")
                 self.source = _stored_socket(mat, image_node)  # None: the input's own color
         elif target.node == baked_shader:  # re-bake a replaced shader
             if baked_shader.get(DELETED_KEY):
-                raise NothingToRebake(f"{mat.name}: its procedural nodes were deleted, nothing to re-bake")
+                raise NothingToRebake(f"{mat.name}: its procedural nodes were deleted, nothing to re-bake "
+                                      "(Transfer works without them)")
             self.source = _stored_socket(mat, baked_shader)
         else:
             self.source = target.socket
@@ -356,6 +374,168 @@ class _Setup:
         return len(doomed)
 
 
+def _deleted(mat) -> bool:
+    """True if a bake in mat deleted the procedural nodes it replaced."""
+    return any(h is not None and h.get(DELETED_KEY) for h in (_baked_node(mat), _baked_shader(mat)))
+
+
+def _baked_image(mats):
+    """The image an earlier bake put in these materials, or None."""
+    for mat in mats:
+        node = _baked_node(mat)
+        if node is not None and node.image is not None:
+            return node.image
+    return None
+
+
+def _baked_uv(obj, mats):
+    """The UV map the baked image is read through: its UV Map node's, else the render map's."""
+    uvs = obj.data.uv_layers
+    for mat in mats:
+        node = mat.node_tree.nodes.get(UV_NODE)
+        if node is not None and node.uv_map in uvs:
+            return node.uv_map
+    render = next((u for u in uvs if u.active_render), None)
+    return render.name if render is not None else None
+
+
+def _new_uv(me, name: str) -> None:
+    """A new UV map, leaving the active and render maps as they were."""
+    active = me.uv_layers.active.name if me.uv_layers.active is not None else None
+    render = next((u.name for u in me.uv_layers if u.active_render), None)
+    me.uv_layers.new(name=name, do_init=False)
+    if active is not None:
+        me.uv_layers.active = me.uv_layers[active]
+    if render is not None:
+        me.uv_layers[render].active_render = True
+
+
+def _palette_image(obj):
+    name = f"{obj.name} Palette"
+    img = bpy.data.images.get(name)
+    if img is not None and img.source in {'GENERATED', 'FILE'}:
+        return img
+    return bpy.data.images.new(name, 8, 8, alpha=True)
+
+
+def _sample_corners(me, img, uv_name: str) -> np.ndarray:
+    """The image's color at every face corner, as display sRGB (loops, 3): each corner read a
+    little inside its face, clear of the bake margin at island edges."""
+    width, height = img.size
+    pixels = np.empty(width * height * 4, np.float32)
+    img.pixels.foreach_get(pixels)
+    pixels = pixels.reshape(height, width, 4)[..., :3]
+    if img.is_float:  # float images hold linear color, byte images display color
+        pixels = bake_palette.srgb(pixels)
+    uv = np.empty(len(me.loops) * 2, np.float32)
+    me.uv_layers[uv_name].uv.foreach_get("vector", uv)
+    uv = uv.reshape(-1, 2).astype(np.float64)
+    loop_face = bake_palette.read_mesh(me).loop_face
+    count = np.bincount(loop_face, minlength=len(me.polygons))[:, None]
+    centre = np.stack([np.bincount(loop_face, uv[:, i], len(me.polygons)) for i in range(2)], 1) / np.maximum(count, 1)
+    uv += 0.15 * (centre[loop_face] - uv)
+    x = np.clip((np.mod(uv[:, 0], 1.0) * width).astype(np.int64), 0, width - 1)
+    y = np.clip((np.mod(uv[:, 1], 1.0) * height).astype(np.int64), 0, height - 1)
+    return pixels[y, x]
+
+
+def _use_image(mat, img, uv_name: str) -> None:
+    """Point the material's baked image node at img, read through uv_name."""
+    nodes, links = mat.node_tree.nodes, mat.node_tree.links
+    node = nodes.get(BAKED_NODE)
+    if node is None:
+        return
+    node.image = img
+    uv_node = nodes.get(UV_NODE)
+    if uv_node is None:
+        uv_node = nodes.new("ShaderNodeUVMap")
+        uv_node.name = UV_NODE
+        uv_node.location = (node.location.x - 220, node.location.y - 120)
+    uv_node.uv_map = uv_name
+    links.new(uv_node.outputs["UV"], node.inputs["Vector"])
+
+
+def _copy_uv(me, src: str, dst: str) -> None:
+    """A copy of UV map src named dst, leaving the render map as it was."""
+    render = next((u.name for u in me.uv_layers if u.active_render), None)
+    uv = np.empty(len(me.loops) * 2, np.float32)
+    me.uv_layers[src].uv.foreach_get("vector", uv)
+    layer = me.uv_layers.new(name=dst, do_init=False)
+    me.uv_layers[layer.name].uv.foreach_set("vector", uv)
+    if render is not None:
+        me.uv_layers[render].active_render = True
+
+
+class _TransferSetup:
+    """Temporary nodes that make one material show its old baked image, read through the old UVs,
+    for the bake to write into the image on the new UVs."""
+
+    def __init__(self, mat, img, source, source_uv: str, uv_name: str):
+        self.mat = mat
+        tree = mat.node_tree
+        nodes, links = tree.nodes, tree.links
+        self.was_active = {n.name: n.is_active_output for n in _outputs(tree)}
+        self.temp = []
+
+        def temp(kind):
+            node = nodes.new(kind)
+            self.temp.append(node)
+            return node
+
+        read_uv = temp("ShaderNodeUVMap")
+        read_uv.uv_map = source_uv
+        read = temp("ShaderNodeTexImage")
+        read.image = source
+        read.interpolation = 'Cubic'  # smooth when the image grows
+        read.extension = 'EXTEND'
+        links.new(read_uv.outputs["UV"], read.inputs["Vector"])
+        diffuse = temp("ShaderNodeBsdfDiffuse")
+        links.new(read.outputs["Color"], diffuse.inputs["Color"])
+        out = temp("ShaderNodeOutputMaterial")
+        out.target = 'CYCLES'
+        links.new(diffuse.outputs["BSDF"], out.inputs["Surface"])
+        for n in _outputs(tree):
+            n.is_active_output = n == out
+
+        # Where the bake goes: the material's baked image node, or a temporary one if it has none
+        # (a material added since: the bake writes every material's faces).
+        write = _baked_node(mat)
+        if write is None or write.image != img:
+            write = temp("ShaderNodeTexImage")
+            write.image = img
+        self.uv_node = nodes.get(UV_NODE) if write.name == BAKED_NODE else None
+        write_uv = temp("ShaderNodeUVMap")
+        write_uv.uv_map = uv_name
+        self.vector_from = write.inputs["Vector"].links[0].from_socket if write.inputs["Vector"].is_linked else None
+        links.new(write_uv.outputs["UV"], write.inputs["Vector"])
+        self.write = write
+        nodes.active = write  # the bake writes to the active image node
+
+    def finish(self, uv_name) -> None:
+        """Remove the temporary nodes; with uv_name, the baked image is read through that map from now on."""
+        tree = self.mat.node_tree
+        nodes, links = tree.nodes, tree.links
+        write = self.write if self.write.name == BAKED_NODE else None
+        for n in self.temp:
+            nodes.remove(n)
+        for n in _outputs(tree):
+            n.is_active_output = self.was_active.get(n.name, False)
+        if write is None:
+            return
+        if self.vector_from is not None:
+            links.new(self.vector_from, write.inputs["Vector"])
+        if uv_name is None:
+            return
+        uv_node = self.uv_node
+        if uv_node is None:
+            uv_node = nodes.new("ShaderNodeUVMap")
+            uv_node.name = UV_NODE
+            uv_node.location = (write.location.x - 220, write.location.y - 120)
+        uv_node.uv_map = uv_name
+        links.new(uv_node.outputs["UV"], write.inputs["Vector"])
+        nodes.active = write
+
+
 def _bake_uv(context, obj, mode: str, margin: int, size: int, relayout: bool = False, search: float = 0.0):
     """The UV map to bake onto, made active for the bake; (name, note) or (None, reason)."""
     uvs = obj.data.uv_layers
@@ -397,13 +577,24 @@ def _select_only(context, obj) -> None:
 
 
 class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
-    """Bake each selected object's procedural color into an image texture on its UVs and use
-    that image in place of the procedural nodes, ready to paint"""
+    """Bake each selected object's procedural color into an image texture on its UVs, or into a small
+    palette of colors and gradients its UVs point at, and use that image in place of the procedural nodes"""
 
     bl_idname = "object.ev_bake_to_texture"
     bl_label = "Bake to Texture"
     bl_options = {'REGISTER', 'UNDO'}
 
+    bake_to: bpy.props.EnumProperty(
+        name="Bake To",
+        items=[
+            ('TEXTURE', "Texture", "An image covering the whole surface, laid out on its own UVs, to paint on"),
+            ('PALETTE', "Palette",
+             f"A tiny image of a few colors and gradients, with each face's UVs ({PALETTE_UV}) moved onto its "
+             "color: for big objects with few colors, such as terrain. Recolor a swatch to recolor every face "
+             "using it. Detail smaller than a face is lost, and it isn't for painting"),
+        ],
+        default='TEXTURE',
+    )
     resolution: bpy.props.EnumProperty(name="Resolution", items=RESOLUTIONS, default='2048')
     margin: bpy.props.IntProperty(
         name="Margin", description="Pixels the bake extends past UV island edges, so seams don't show",
@@ -415,7 +606,7 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
             ('NEW', "New Bake UVs",
              f"Lay out a dedicated {BAKE_UV} map for the baked image only: the best of several unwraps "
              "(existing maps' islands, grown charts, Smart UV Project), packed tight at one texel density. "
-             "Existing UV maps stay as they are and keep driving everything else. Re-bake lays it out anew"),
+             "Existing UV maps stay as they are and keep driving everything else"),
             ('EXISTING', "Existing UVs",
              "Bake onto the active UV map. Only for clean UVs: overlapping or repeating UVs (tiling, "
              "mirroring) bake the same pixels several times. Objects without UVs get new ones"),
@@ -427,6 +618,22 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
         description=f"Seconds per object spent repacking a new {BAKE_UV} map tighter (a heuristic search, "
                     "trying other island orders and turns); 0 packs once",
         default=2.0, min=0.0, soft_max=10.0, max=60.0,
+    )
+    palette_colors: bpy.props.IntProperty(
+        name="Colors", description="How many colors the palette holds (gradients run between them)",
+        default=16, min=2, max=64,
+    )
+    palette_gradients: bpy.props.BoolProperty(
+        name="Gradients",
+        description="Let a face blend between two palette colors along a gradient strip, where that fits it "
+                    "clearly better than one flat color",
+        default=True,
+    )
+    palette_cleanup: bpy.props.IntProperty(
+        name="Clean Up",
+        description="Passes smoothing away specks: colors averaged with neighbouring vertices (gradients), "
+                    "or a face unlike all its neighbours taking their color (flat). 0 keeps every speck",
+        default=1, min=0, max=5,
     )
     connect: bpy.props.BoolProperty(
         name="Use Baked Texture",
@@ -452,11 +659,23 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
                     "Cleaner, but those objects can't be re-baked",
         default=False,
     )
-    rebake: bpy.props.BoolProperty(
-        name="Re-bake Already Baked",
-        description="Bake again from the procedural nodes, replacing the baked image and anything painted on it "
-                    f"(and laying out {BAKE_UV} anew)",
-        default=False,
+    already: bpy.props.EnumProperty(
+        name="Already Baked",
+        items=[
+            ('SKIP', "Skip", "Leave objects already baked as they are"),
+            ('TRANSFER', "Transfer",
+             "Keep the baked image, painting included, and bake it onto a new UV layout and/or the size above, "
+             "reading it through its old UVs. Needs no procedural nodes"),
+            ('REBAKE', "Re-bake",
+             "Bake again from the procedural nodes, replacing the baked image and anything painted on it"),
+        ],
+        default='SKIP',
+    )
+    relayout: bpy.props.BoolProperty(
+        name="New UV Layout",
+        description=f"When transferring or re-baking, lay out {BAKE_UV} anew (off: keep its layout, "
+                    "change only the size)",
+        default=True,
     )
     paint_after: bpy.props.BoolProperty(
         name="Start Painting", description="Paint the active object's baked texture afterwards", default=True,
@@ -474,21 +693,34 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = True
-        layout.prop(self, "resolution", expand=True)
-        layout.prop(self, "margin")
-        layout.prop(self, "uv_mode", expand=True)
-        sub = layout.column()
-        sub.active = self.uv_mode == 'NEW'
-        sub.prop(self, "pack_search")
+        texture = self.bake_to == 'TEXTURE'
+        layout.prop(self, "bake_to", expand=True)
+        if texture:
+            layout.prop(self, "resolution", expand=True)
+            layout.prop(self, "margin")
+            layout.prop(self, "uv_mode", expand=True)
+            sub = layout.column()
+            sub.active = self.uv_mode == 'NEW'
+            sub.prop(self, "pack_search")
+        else:
+            layout.prop(self, "palette_colors")
+            layout.prop(self, "palette_gradients")
+            layout.prop(self, "palette_cleanup")
+        layout.prop(self, "already", expand=True)
+        if texture:
+            sub = layout.column()
+            sub.active = self.uv_mode == 'NEW' and self.already != 'SKIP'
+            sub.prop(self, "relayout")
         layout.prop(self, "bake_from", expand=True)
         layout.prop(self, "connect")
         sub = layout.column()
         sub.active = self.connect
         sub.prop(self, "delete_old")
-        layout.prop(self, "rebake")
-        layout.prop(self, "paint_after")
+        if texture:
+            layout.prop(self, "paint_after")
         names = [o.name for o in context.selected_objects if o.type == 'MESH']
-        layout.label(text=f"{len(names)} object(s): one {self.resolution} px texture each", icon='INFO')
+        each = f"one {self.resolution} px texture each" if texture else "one small palette image each"
+        layout.label(text=f"{len(names)} object(s): {each}", icon='INFO')
 
     def execute(self, context):
         if context.mode != 'OBJECT':
@@ -521,12 +753,13 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
             self.report({'WARNING'}, notes[0] if notes else "Nothing was baked")
             return {'CANCELLED'}
 
-        msg = f"Baked {len(baked)} texture(s) at {size} px"
+        msg = (f"Baked {len(baked)} texture(s) at {size} px" if self.bake_to == 'TEXTURE'
+               else f"Baked {len(baked)} palette(s)")
         if notes:
             msg += f"; {notes[0]}" + (f" (+{len(notes) - 1} more in the console)" if len(notes) > 1 else "")
         self.report({'INFO'}, msg)
 
-        if self.paint_after and self.connect and active in [o for o, _img in baked]:
+        if self.bake_to == 'TEXTURE' and self.paint_after and self.connect and active in [o for o, _img in baked]:
             img = next(img for o, img in baked if o == active)
             try:
                 bpy.ops.paint.ev_paint_selected(image=img.name)
@@ -545,12 +778,26 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
         if not mats:
             notes.append(f"{obj.name}: skipped, no node material to bake")
             return
-        if not self.rebake and all(is_baked(m, self.bake_from) for m in mats):
-            notes.append(f"{obj.name}: already baked (turn on Re-bake to replace it and its paint)")
+        transfer = self.already == 'TRANSFER' and _baked_image(mats) is not None
+        if transfer and self.bake_to == 'TEXTURE':
+            self._transfer(context, obj, mats, size, notes, baked, done_meshes)
+            return
+        if not transfer:
+            if self.already == 'SKIP' and all(is_baked(m, self.bake_from) for m in mats):
+                notes.append(f"{obj.name}: already baked (set Already Baked to Transfer or Re-bake to redo it)")
+                return
+            gone = next((m for m in mats if is_baked(m, self.bake_from) and _deleted(m)), None)
+            if gone is not None:  # say so before the UVs or the image change
+                notes.insert(0, f"{gone.name}: its procedural nodes were deleted, nothing to re-bake "
+                                "(Transfer works without them)")
+                return
+        if self.bake_to == 'PALETTE':
+            self._palette(context, obj, mats, transfer, notes, baked, done_meshes)
             return
 
         _select_only(context, obj)
-        uv_name, uv_note = _bake_uv(context, obj, self.uv_mode, self.margin, size, relayout=self.rebake,
+        relayout = self.already == 'REBAKE' and self.relayout
+        uv_name, uv_note = _bake_uv(context, obj, self.uv_mode, self.margin, size, relayout=relayout,
                                     search=self.pack_search)
         if uv_name is None:
             notes.append(f"{obj.name}: skipped, {uv_note}")
@@ -593,6 +840,179 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
         done_meshes[obj.data] = obj.name
         baked.append((obj, img))
         print(f"Bake to Texture: {obj.name} -> {img.name}, {where}")
+
+    def _palette(self, context, obj, mats, transfer: bool, notes, baked, done_meshes) -> None:
+        """Bake the object's color at every face corner (or, transferring, read it from its baked
+        image) and replace it with a palette of colors and gradients its UVs point at."""
+        me = obj.data
+        if me.uv_layers.get(PALETTE_UV) is None and len(me.uv_layers) >= 8:
+            notes.append(f"{obj.name}: skipped, it already has 8 UV maps, Blender's limit (remove one)")
+            return
+        _select_only(context, obj)
+        setups = []
+        if transfer:
+            source = _baked_image(mats)
+            source_uv = _baked_uv(obj, mats)
+            if not source.has_data and source.source == 'FILE':
+                source.reload()
+            if source_uv is None or not source.size[0]:
+                notes.append(f"{obj.name}: skipped, can't read its baked image {source.name}")
+                return
+            corners = _sample_corners(me, source, source_uv)
+            img = _palette_image(obj)
+        else:
+            _make_materials_own(obj, notes)
+            mats = list(dict.fromkeys(
+                s.material for s in obj.material_slots if s.material is not None and s.material.use_nodes
+            ))
+            img = _palette_image(obj)
+            if me.uv_layers.get(PALETTE_UV) is None:
+                _new_uv(me, PALETTE_UV)
+            colors = me.color_attributes
+            was = colors.active_color_index, colors.render_color_index
+            sample = colors.new(SAMPLE_ATTR, 'FLOAT_COLOR', 'CORNER').name
+            colors.active_color = colors[sample]
+            try:
+                for mat in mats:
+                    setups.append(_Setup(mat, img, PALETTE_UV, self.bake_from))
+                bpy.ops.object.bake(
+                    type='DIFFUSE', pass_filter={'COLOR'}, target='VERTEX_COLORS', use_clear=True,
+                    use_selected_to_active=False,
+                )
+                data = np.empty(len(me.loops) * 4, np.float32)
+                colors[sample].data.foreach_get("color", data)
+                corners = bake_palette.srgb(data.reshape(-1, 4)[:, :3])
+            except (RuntimeError, NothingToRebake) as exc:
+                for setup in setups:
+                    setup.finish(connect=False)
+                reason = str(exc).strip()
+                notes.insert(0, reason if isinstance(exc, NothingToRebake) else f"{obj.name}: bake failed: {reason}")
+                return
+            finally:
+                colors.remove(colors[sample])
+                if was[0] < len(colors):
+                    colors.active_color_index = was[0]
+                if was[1] < len(colors):
+                    colors.render_color_index = was[1]
+
+        result = bake_palette.build(bake_palette.read_mesh(me), corners, self.palette_colors,
+                                    self.palette_gradients, self.palette_cleanup)
+        height, width = result.pixels.shape[:2]
+        if tuple(img.size) != (width, height):
+            img.scale(width, height)
+        img.pixels.foreach_set(result.pixels.astype(np.float32).ravel())
+        if me.uv_layers.get(PALETTE_UV) is None:
+            _new_uv(me, PALETTE_UV)
+        me.uv_layers[PALETTE_UV].uv.foreach_set("vector", result.uv.astype(np.float32).ravel())
+
+        if transfer:
+            for mat in dict.fromkeys(mats):
+                _use_image(mat, img, PALETTE_UV)
+        else:
+            deleted = sum(setup.finish(connect=self.connect, delete_old=self.delete_old) for setup in setups)
+            if deleted:
+                notes.append(f"{obj.name}: deleted {deleted} old procedural node(s)")
+        for mat in dict.fromkeys(mats):
+            node = _baked_node(mat)
+            if node is not None and node.image == img:
+                node.interpolation = 'Linear' if result.gradients else 'Closest'
+
+        where = _store_image(img)
+        done_meshes[obj.data] = obj.name
+        baked.append((obj, img))
+        gradients = f" and {result.gradients} gradients" if result.gradients else ""
+        notes.append(f"{obj.name}: {result.colors} colors{gradients} in a {width}x{height} px palette, "
+                     f"typically {result.error:.0f}/255 off the {'baked image' if transfer else 'material'}")
+        print(f"Bake to Texture: {obj.name} -> {img.name}, {where}")
+
+    def _transfer(self, context, obj, mats, size, notes, baked, done_meshes) -> None:
+        """Bake the object's current baked image onto its new layout and size, paint included."""
+        me = obj.data
+        img = _baked_image(mats)
+        if not img.has_data and img.source == 'FILE':
+            img.reload()
+        width, height = img.size
+        if not width or not height:
+            notes.append(f"{obj.name}: skipped, its baked image {img.name} has no pixels (is its file missing?)")
+            return
+        old_uv = _baked_uv(obj, mats)
+        if old_uv is None:
+            notes.append(f"{obj.name}: skipped, can't tell which UV map its baked image uses")
+            return
+        _select_only(context, obj)
+
+        source = None
+        source_uv = old_uv
+        try:
+            relayout = self.uv_mode == 'NEW' and self.relayout
+            if relayout and old_uv == BAKE_UV:
+                # The new layout overwrites EV Bake UV: keep the old one to read the image through.
+                if len(me.uv_layers) >= 8:
+                    notes.append(f"{obj.name}: skipped, it has 8 UV maps, Blender's limit, and a transfer "
+                                 "to a new layout needs one more for a moment (turn off New UV Layout)")
+                    return
+                _copy_uv(me, old_uv, PREVIOUS_UV)
+                source_uv = PREVIOUS_UV
+            uv_name, uv_note = _bake_uv(context, obj, self.uv_mode, self.margin, size, relayout=relayout,
+                                        search=self.pack_search)
+            if uv_name is None:
+                notes.append(f"{obj.name}: skipped, {uv_note}")
+                return
+            if uv_note:
+                notes.append(f"{obj.name}: {uv_note}")
+
+            # A copy of the image as it is now (paint included) to read from, then the image itself is
+            # resized and baked into, so the materials keep using it.
+            pixels = np.empty(width * height * 4, np.float32)
+            img.pixels.foreach_get(pixels)
+            source = bpy.data.images.new(f"{img.name} (transfer)", width, height, alpha=True,
+                                         float_buffer=img.is_float)
+            source.colorspace_settings.name = img.colorspace_settings.name
+            source.pixels.foreach_set(pixels)
+            # A palette isn't resized into a texture: the texture gets its own image.
+            from_palette = img == bpy.data.images.get(f"{obj.name} Palette")
+            target = _image_for(obj, size) if from_palette else img
+            nodes = [n for n in map(_baked_node, dict.fromkeys(mats)) if n is not None and n.image == img]
+            was = [(n, n.image, n.interpolation) for n in nodes]
+            if from_palette:
+                for n in nodes:
+                    n.image, n.interpolation = target, 'Linear'
+            elif tuple(img.size) != (size, size):
+                img.scale(size, size)
+
+            setups = []
+            try:
+                for mat in dict.fromkeys(mats):
+                    setups.append(_TransferSetup(mat, target, source, source_uv, uv_name))
+                bpy.ops.object.bake(
+                    type='DIFFUSE', pass_filter={'COLOR'}, margin=self.margin, margin_type='EXTEND',
+                    use_clear=True, target='IMAGE_TEXTURES', use_selected_to_active=False,
+                )
+            except RuntimeError as exc:
+                for setup in setups:
+                    setup.finish(None)
+                for n, image, interpolation in was:
+                    n.image, n.interpolation = image, interpolation
+                if not from_palette:
+                    img.scale(width, height)
+                    img.pixels.foreach_set(pixels)  # as it was, paint and all
+                notes.insert(0, f"{obj.name}: transfer failed: {str(exc).strip()}")
+                return
+            for setup in setups:
+                setup.finish(uv_name)
+        finally:
+            if source is not None:
+                bpy.data.images.remove(source)
+            if me.uv_layers.get(PREVIOUS_UV) is not None:
+                me.uv_layers.remove(me.uv_layers[PREVIOUS_UV])
+                me.uv_layers.active = me.uv_layers.get(BAKE_UV) or me.uv_layers.active
+
+        where = _store_image(target)
+        done_meshes[obj.data] = obj.name
+        baked.append((obj, target))
+        notes.append(f"{obj.name}: transferred {img.name} from {width} px on {old_uv} to {target.name}, "
+                     f"{size} px on {uv_name}")
+        print(f"Bake to Texture: {obj.name} -> {target.name} (transferred), {where}")
 
 
 classes = (OBJECT_OT_ev_bake_to_texture,)
