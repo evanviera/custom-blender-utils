@@ -28,10 +28,13 @@ its own map, EV Palette UV, are moved onto its color or along a gradient strip.
 
 Bakes use Cycles at one sample, or RAY_SAMPLES when the shader has nodes that trace
 rays (Ambient Occlusion, Bevel), whose single samples are noise; then they restore
-the render engine, samples, selection and the materials' active outputs.
+the render engine, samples, selection and the materials' active outputs. While
+an object bakes, every other object is hidden from all rays but shadow rays (see
+_others_shadows_only).
 """
 
 import os
+from contextlib import contextmanager
 from typing import NamedTuple
 
 import numpy as np
@@ -266,6 +269,43 @@ def _ray_nodes(mats) -> list:
             if n.type == 'GROUP' and n.node_tree:
                 stack.append(n.node_tree)
     return sorted(found.values())
+
+
+# Every kind of ray but shadow rays, as Object > Visibility > Ray Visibility names them.
+NON_SHADOW_RAYS = ("visible_camera", "visible_diffuse", "visible_glossy", "visible_transmission",
+                   "visible_volume_scatter")
+
+
+@contextmanager
+def _others_shadows_only(context, obj):
+    """Hide every object but obj from all rays but shadow rays, for the length of a bake.
+
+    A color bake reads only obj's own shader, and Ambient Occlusion nodes find other objects with
+    shadow rays, so the bake doesn't change. Cycles does still send other rays to the rest of the
+    scene, and shading some objects there crashes Blender 5.2: an emission material whose image
+    texture is projected from a camera object read outside its image (EXC_BAD_ACCESS in
+    kernel_image_interp)."""
+    depsgraph = context.evaluated_depsgraph_get()
+    others = set(context.scene.objects)
+    for inst in depsgraph.object_instances:  # objects in instanced collections, and instancers
+        others.add(inst.object.original)
+        if inst.parent is not None:
+            others.add(inst.parent.original)
+    others.discard(obj)
+    hidden = []
+    for o in others:
+        for flag in NON_SHADOW_RAYS:
+            if getattr(o, flag, False):
+                try:
+                    setattr(o, flag, False)
+                except (AttributeError, RuntimeError):  # linked from a library: left as it is
+                    break
+                hidden.append((o, flag))
+    try:
+        yield
+    finally:
+        for o, flag in hidden:
+            setattr(o, flag, True)
 
 
 class _Setup:
@@ -863,10 +903,11 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
                         f"Principled BSDF with the texture takes its place"
                     )
             # Diffuse color only: no lighting, and the temporary nodes show just the color.
-            bpy.ops.object.bake(
-                type='DIFFUSE', pass_filter={'COLOR'}, margin=self.margin, margin_type='EXTEND',
-                use_clear=True, target='IMAGE_TEXTURES', use_selected_to_active=False,
-            )
+            with _others_shadows_only(context, obj):
+                bpy.ops.object.bake(
+                    type='DIFFUSE', pass_filter={'COLOR'}, margin=self.margin, margin_type='EXTEND',
+                    use_clear=True, target='IMAGE_TEXTURES', use_selected_to_active=False,
+                )
         except (RuntimeError, NothingToRebake) as exc:
             for setup in setups:
                 setup.finish(connect=False)
@@ -916,10 +957,11 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
             try:
                 for mat in mats:
                     setups.append(_Setup(mat, img, PALETTE_UV, self.bake_from))
-                bpy.ops.object.bake(
-                    type='DIFFUSE', pass_filter={'COLOR'}, target='VERTEX_COLORS', use_clear=True,
-                    use_selected_to_active=False,
-                )
+                with _others_shadows_only(context, obj):
+                    bpy.ops.object.bake(
+                        type='DIFFUSE', pass_filter={'COLOR'}, target='VERTEX_COLORS', use_clear=True,
+                        use_selected_to_active=False,
+                    )
                 data = np.empty(len(me.loops) * 4, np.float32)
                 colors[sample].data.foreach_get("color", data)
                 corners = bake_palette.srgb(data.reshape(-1, 4)[:, :3])
@@ -1025,10 +1067,11 @@ class OBJECT_OT_ev_bake_to_texture(bpy.types.Operator):
             try:
                 for mat in dict.fromkeys(mats):
                     setups.append(_TransferSetup(mat, target, source, source_uv, uv_name))
-                bpy.ops.object.bake(
-                    type='DIFFUSE', pass_filter={'COLOR'}, margin=self.margin, margin_type='EXTEND',
-                    use_clear=True, target='IMAGE_TEXTURES', use_selected_to_active=False,
-                )
+                with _others_shadows_only(context, obj):
+                    bpy.ops.object.bake(
+                        type='DIFFUSE', pass_filter={'COLOR'}, margin=self.margin, margin_type='EXTEND',
+                        use_clear=True, target='IMAGE_TEXTURES', use_selected_to_active=False,
+                    )
             except RuntimeError as exc:
                 for setup in setups:
                     setup.finish(None)
