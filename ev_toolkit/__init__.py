@@ -30,6 +30,8 @@ from . import painting
 from . import bake_uv
 from . import bake_palette
 from . import bake
+from . import psd_writer
+from . import matte_export
 
 # If any of these modules were previously imported, reload them (dependencies first)
 if "bpy" in locals():
@@ -45,6 +47,8 @@ if "bpy" in locals():
     importlib.reload(bake_uv)
     importlib.reload(bake_palette)
     importlib.reload(bake)
+    importlib.reload(psd_writer)
+    importlib.reload(matte_export)
 
 import bpy  # noqa: E402  (marks a reload on the next import)
 
@@ -55,6 +59,7 @@ def register():
     ui.register()
     painting.register()
     bake.register()
+    matte_export.register()
     preferences.register_keymaps()
     painting.register_keymaps()
 
@@ -62,6 +67,7 @@ def register():
 def unregister():
     painting.unregister_keymaps()
     preferences.unregister_keymaps()
+    matte_export.unregister()
     bake.unregister()
     painting.unregister()
     ui.unregister()

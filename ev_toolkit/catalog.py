@@ -158,6 +158,8 @@ ACTIONS: Tuple[Action, ...] = (
            GROUP_PAINT, props=(("bake_to", 'TEXTURE'), ("already", 'TRANSFER'))),
     Action("BAKE_REBAKE", 91, "object.ev_bake_to_texture", "Re-bake from Procedural Nodes", 'FILE_REFRESH',
            GROUP_PAINT, props=(("bake_to", 'TEXTURE'), ("already", 'REBAKE'))),
+    Action("EXPORT_MATTE_PAINTING", 92, "render.ev_export_matte_painting", "Export Matte Painting",
+           'RENDERLAYERS', GROUP_PAINT),
     # Collections
     Action("EDIT_COLLECTION", 30, "collection.edit_instanced_collection", "Edit / Close Collection", 'OUTLINER_COLLECTION', GROUP_COLLECTIONS, _edit_collection_label),
     Action("DUPLICATE_COLLECTION", 31, "object.duplicate_instanced_collection", "Duplicate Collection", 'DUPLICATE', GROUP_COLLECTIONS),
